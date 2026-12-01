@@ -7,13 +7,14 @@ run, read as described under [The logs](#the-logs-and-how-the-figures-were-made)
 
 **Result, real frames in the city** (the title's frames, before frame generation):
 
-| | First run (17:04) | Last runs (17:50, 17:58) |
+| | First run (17:04) | Final settings, longest run (run 9, 18:08) |
 |---|---|---|
-| Median of 5-second samples | 20.1 fps | **23.6 fps** |
-| Worst 5-second sample | 17.9 fps | **20.5 fps** |
-| Best 5-second sample | 25.6 fps | **28.6 to 35.8 fps** |
-| Submitting thread's work a frame (median) | 37.7 ms | **27.2 ms** |
+| Median of 5-second samples | 20.1 fps | **24.4 fps** |
+| Worst 5-second sample | 17.9 fps | **22.0 fps** |
+| Best 5-second sample | 25.6 fps | **27.7 fps** (35.8 in run 8) |
+| Submitting thread's work a frame (median) | 37.7 ms | **26.2 ms** |
 | Waiting for the card in it (median) | 14.7 ms | **0.5 ms** |
+| Card busy (median) | 87 % | **98 %** |
 
 With FSR 3.1 frame generation on (from run 5), about twice as many frames reach
 the screen; the logs count only the title's own. On the way, a setting that
@@ -79,7 +80,7 @@ Two things take turns:
    thread was the limit again.
 
 So the last runs sit where both are about even, at about 23 to 28 real fps in
-busy streets. The README of the project reports 25 to 30 fps on its own,
+busy streets, the card slightly ahead as the limit (run 9: 98 % busy). The README of the project reports 25 to 30 fps on its own,
 faster PC.
 
 ## What was changed
@@ -184,7 +185,8 @@ per-second lines were kept, ranges where only readings during the session were.
 | 5 | 17:24 | Frame generation on | 17.8 / **20.6** / 23.9 | 33-42 ms | - / about 7 ms | 75-94 % | 3.0-5.3 us |
 | 6 | 17:30 | FSR 4 lossy beta (Balanced) | 18.0 / **21.7** / 24.7 | 36.6 ms | 4.3 / 7.9 ms | 87 % | 3.99 us |
 | 7 | 17:50 | Proxy DLL out, page file, restart, title settings, shadow levels, no frame cap | 20.8 / **23.6** / 28.6 | 27.3 ms | 0.8 / 10.4 ms | 99 % | 3.48 us |
-| 8 | 17:58 | FSR Performance | 20.5 / **23.6** / 35.8 | 27.2 ms | 0.5 / 10.8 ms | 89 % | 3.96 us |
+| 8 | 17:58 | FSR Performance (45 s in the world) | 20.5 / **23.6** / 35.8 | 27.2 ms | 0.5 / 10.8 ms | 89 % | 3.96 us |
+| 9 | 18:08 | Nothing: run 8's settings again, 1.5 minutes in the world | 22.0 / **24.4** / 27.7 | 26.2 ms | 0.5 / 11.5 ms | 98 % | 3.78 us |
 
 What the runs say:
 
@@ -204,6 +206,9 @@ What the runs say:
   them apart.
 - **Run 7 -> 8: the card from 99 % to 89 %** with FSR Performance; the frame
   rate stayed, because the thread was the limit again.
+- **Run 9: over a longer drive the card is the limit after all** (98 %, 100 %
+  on the overlay photos), with the thread at 26 ms of a 41 ms frame. Run 8's
+  89 % came from a short, lighter stretch. The steadiest run: 22 to 27.7 fps.
 
 ## Charts
 
@@ -212,9 +217,9 @@ Real frames per second, median of each run's 5-second samples:
 ```mermaid
 xychart-beta
     title "Median real fps per run"
-    x-axis "Run" ["1", "2", "3", "4", "5", "6", "7", "8"]
+    x-axis "Run" ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
     y-axis "fps" 0 --> 40
-    bar [20.1, 18.4, 10.8, 25.2, 20.6, 21.7, 23.6, 23.6]
+    bar [20.1, 18.4, 10.8, 25.2, 20.6, 21.7, 23.6, 23.6, 24.4]
 ```
 
 The worst 5-second sample of each run (the stutter of runs 2 and 3):
@@ -222,9 +227,9 @@ The worst 5-second sample of each run (the stutter of runs 2 and 3):
 ```mermaid
 xychart-beta
     title "Worst 5-second sample per run, real fps"
-    x-axis "Run" ["1", "2", "3", "4", "5", "6", "7", "8"]
+    x-axis "Run" ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
     y-axis "fps" 0 --> 40
-    bar [17.9, 7.8, 3.7, 18.1, 17.8, 18.0, 20.8, 20.5]
+    bar [17.9, 7.8, 3.7, 18.1, 17.8, 18.0, 20.8, 20.5, 22.0]
 ```
 
 The submitting thread's work a frame, median, in the runs whose per-second
@@ -233,9 +238,9 @@ lines were kept:
 ```mermaid
 xychart-beta
     title "Submitting thread, ms of work a frame (median)"
-    x-axis "Run" ["1", "6", "7", "8"]
+    x-axis "Run" ["1", "6", "7", "8", "9"]
     y-axis "ms" 0 --> 40
-    bar [37.7, 36.6, 27.3, 27.2]
+    bar [37.7, 36.6, 27.3, 27.2, 26.2]
 ```
 
 ## What did not help
@@ -250,7 +255,14 @@ xychart-beta
 
 ## Next things to try
 
-One at a time, the same place each time, Launch overrides:
+The card is the limit now (run 9), so first what costs it time, one per run:
+
+- Frame generation off: what it costs the card at 4K, in real frames.
+- FSR 3 instead of the FSR 4 beta, at Performance.
+- Volumetrics and water (both at 4) lowered from the F1 menu, watching "GPU
+  busy" on the F3 overlay.
+
+Then the CPU side, one at a time, the same place each time, Launch overrides:
 
 1. `VICTORY_LANE_CORE=1`: the submitting thread gets core 7 to itself, the
    one the title's own threads never use (they are given processors 0-13).
@@ -273,6 +285,7 @@ One at a time, the same place each time, Launch overrides:
 |---|---|
 | [logs/run1-1704-auto-threads-game-upscaler.txt](logs/run1-1704-auto-threads-game-upscaler.txt) | Run 1, from `play-1796162629.log` (5.2 MB) |
 | [logs/run8-1758-fsr-performance.txt](logs/run8-1758-fsr-performance.txt) | Run 8, from `launcher-output.txt` (3.2 MB) |
+| [logs/run9-1807-fsr-performance-long.txt](logs/run9-1807-fsr-performance-long.txt) | Run 9, from `launcher-output.txt` (6.2 MB) |
 | [extract-stats.ps1](extract-stats.ps1) | Makes such a file from any log |
 
 Each file begins with a per-second table (card busy, the submitting thread's

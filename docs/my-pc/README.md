@@ -23,6 +23,21 @@ fps for half a minute at a time. That is gone.
 Read differences of 10 % between runs with care: each run drove through a
 different part of the city (5,000 to 12,800 draws a frame).
 
+**On screen, with the final settings** (the in-game overlay, F3, read off two
+photos of the monitor taken after run 8; the photos are not in the repository,
+which takes no screenshots of the title, `docs/asset-policy.md`):
+
+| Place | Shown fps (frame generation) | Real fps | Frame | GPU busy | Submit | VRAM | Late lists |
+|---|---|---|---|---|---|---|---|
+| Standing at a road junction, open view | **58** | 29 | 34.3 ms (p90 52, max 34) | 100 % | 12.9 ms | 13.1 / 23.2 GB (56 %) | 133.2, 21 ms |
+| Standing at a shop front, dense props | **54** | 27 | 36.0 ms (p90 1, max 36) | 100 % | 12.8 ms | 11.6 / 23.2 GB (50 %) | 148.8, 15 ms |
+
+Standing still, the card is the limit (100 % busy) and the frame is 34-36 ms:
+27-29 real fps, 54-58 on screen. VRAM stays near half of the 23.2 GB budget.
+(The overlay's "Submit" is a different measure from the log's "submitting
+thread worked" in the tables below, which counts all of that thread's time
+in a frame.)
+
 - [The PC](#the-pc)
 - [What limits a frame here](#what-limits-a-frame-here)
 - [What was changed](#what-was-changed)

@@ -258,8 +258,12 @@ pub(crate) fn settle() {
             Some((own, _)) if part == Part::Lane => own,
             _ => &helpers,
         };
-        // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        // SAFETY: a handle kept open, and the system's own set ids (none:
+        // no selection, where all cores are alike).
+        unsafe {
+            let at = if sets.is_empty() { null } else { sets.as_ptr() };
+            SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32)
+        };
         // (A thread beside the frame keeps what it has.)
         if part != Part::Beside {
             // SAFETY: as above.
@@ -321,10 +325,12 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
-        return;
-    }
+    // All alike (or nothing known): no processors to ask for, but the thread
+    // is still counted, for its priority ([`lane_priority`]) and a core of
+    // its own ([`lane_core`]). Before, it returned here, so on a processor
+    // of one complex (7800X3D, 9800X3D) the submitting thread stayed at
+    // "above normal" and its helpers at "normal", under the title's job
+    // workers at "highest": the very thing `lane_priority` is there to stop.
     // SAFETY: our own thread; the handle stays open.
     let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
     if thread.is_null() {
@@ -333,7 +339,11 @@ fn ask(what: &str, from: u32) {
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part_of(what)));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    if fast.is_empty() {
+        tracing::info!(what, of, "all cores alike: the thread is placed by priority alone (VICTORY_FAST_CORES=0: not)");
+    } else {
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
 }
 
 /// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE=1`;
@@ -857,6 +867,10 @@ mod tests {
         // One complex (7800X3D, 9800X3D): nothing.
         let one: Vec<(u32, u32)> = (0..16).map(|i| (256 + i, 96 * MB)).collect();
         assert!(fast_by_cache(&alike(16), &one).is_empty());
+        // There, a core of its own for the submitting thread is the last
+        // core (processors 14 and 15), the one the title's sets (0-13) leave.
+        let (own, others) = one_core(&alike(16), &[]).unwrap();
+        assert_eq!((own, others.len()), (vec![270, 271], 14));
         // Caches not known: nothing.
         assert!(fast_by_cache(&sets, &[]).is_empty());
         assert!(fast_by_cache(&sets, &l3[..16]).is_empty());

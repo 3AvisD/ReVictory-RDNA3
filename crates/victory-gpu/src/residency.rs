@@ -113,12 +113,37 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     has_growth_reserve(sample_commit(now), bake)
 }
 
+/// Whether the PC has 32 GiB of RAM or less, so that the layer's caches of
+/// host memory keep less: texture staging 128 MiB a frame, 32 MiB of
+/// textures sent ahead, objects let go after 16 submissions instead of 64,
+/// freed host caches not kept for minutes (`VICTORY_RESIDENCY_LIMITED`: `1`
+/// always, `0` never; unset: by the RAM).
+///
+/// It asked for `VICTORY_RESIDENCY=1` as well before, which neither the
+/// launcher nor play.ps1 sets: a 32 GB PC, where the process's ~30 GB of
+/// commit leaves least room, got the caches sized for 64 GB. The admission
+/// of uploads by commit left ([`admit_texture_pass`]) stays with
+/// `VICTORY_RESIDENCY`.
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| {
-        on() && (std::env::var_os("VICTORY_RESIDENCY_LIMITED").is_some_and(|v| v == "1")
-            || memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+        let total = memory_status().map(|s| s.ullTotalPhys);
+        let limited = limited_for(std::env::var("VICTORY_RESIDENCY_LIMITED").ok().as_deref(), total);
+        tracing::info!(
+            limited,
+            ram_mib = total.map(|t| t >> 20),
+            "host memory caches sized for a PC of 32 GiB or less (VICTORY_RESIDENCY_LIMITED=0: not, =1: always)"
+        );
+        limited
     })
+}
+
+fn limited_for(setting: Option<&str>, total_physical: Option<u64>) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => total_physical.is_some_and(|t| t <= 32 * GIB),
+    }
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -193,6 +218,18 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pc_of_32_gib_or_less_is_limited_without_asking() {
+        // A 32 GB PC reports a little under 32 GiB (30.9 on a 9800X3D with
+        // its integrated graphics' share taken).
+        assert!(limited_for(None, Some(31 * GIB)));
+        assert!(limited_for(None, Some(32 * GIB)));
+        assert!(!limited_for(None, Some(64 * GIB)));
+        assert!(!limited_for(None, None));
+        assert!(!limited_for(Some("0"), Some(31 * GIB)));
+        assert!(limited_for(Some(" 1 "), Some(64 * GIB)));
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

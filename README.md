@@ -114,7 +114,7 @@ measurements are made with:
 cargo build --locked --profile diag -p victory --features diagnostics
 .\scripts\play.ps1 -Shaders
 .\scripts\play.ps1 -WarmAll
-.\scripts\play.ps1 -Exe "C:\Games\GTA6\game_scarlett_master.exe" -Log
+.\scripts\play.ps1 -Exe "C:\Games\game_scarlett_master.exe" -Log
 ```
 
 Use your own executable's path; `-Build release` plays the release build. The first

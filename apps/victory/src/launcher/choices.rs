@@ -139,6 +139,13 @@ pub(super) fn threads_for(idx: usize, logical: usize) -> (usize, usize) {
         2 => ((n / 2).clamp(3, 12), (n / 4).clamp(2, 6)),           // Medium
         3 => ((n * 3 / 4).clamp(4, 16), (n * 3 / 8).clamp(2, 10)),  // High
         4 => (n.clamp(4, 20), (n / 2).clamp(2, 12)),                // Max
+        // Auto: Medium's on 16 logical processors or fewer. There the title's
+        // own ~34 threads already fill the processor: on a 9800X3D (16) Max's
+        // 16 + 8 took a translated list call from 3.7 to 6-10 us and stalled
+        // the submitting thread 30-95 ms a frame for lists (frames of 4-10
+        // fps), and Medium's 8 + 4 held 3.0-4.6 us with no such stretches
+        // (2026-12-01, same place, FSR 3 Balanced).
+        _ if n <= 16 => threads_for(2, n),
         _ => ((n * 3 / 4).clamp(4, 16), (n / 3).clamp(2, 10)),      // Auto
     }
 }
@@ -436,10 +443,11 @@ mod tests {
         assert_eq!(ip["VICTORY_THIN_THREADS"], max_thin.to_string());
         assert_eq!(ip["VICTORY_WIDE_THREADS"], max_wide.to_string());
         // Scaling across smaller and larger CPUs for every preset.
-        assert_eq!(threads_for(0, 8), (6, 2));
+        assert_eq!(threads_for(0, 8), (4, 2));
         assert_eq!(threads_for(1, 8), (3, 1));
         assert_eq!(threads_for(4, 8), (8, 4));
-        assert_eq!(threads_for(0, 16), (12, 5));
+        assert_eq!(threads_for(0, 16), (8, 4));
+        assert_eq!(threads_for(0, 16), threads_for(2, 16));
         assert_eq!(threads_for(2, 16), (8, 4));
         assert_eq!(threads_for(4, 16), (16, 8));
         assert_eq!(threads_for(0, 32), (16, 10));

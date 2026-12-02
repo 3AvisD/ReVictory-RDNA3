@@ -38,7 +38,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+const CHUNK: usize = 384;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -145,7 +145,13 @@ impl Front {
         };
         if schedule {
             recording.queued_at.store(micros_now(), Relaxed);
-            held(&READY).push_back(recording.clone());
+            if urgent_on() && recording.submitted_at.load(Relaxed) != 0 {
+                let _ready = held(&READY);
+                held(&URGENT).push_back(recording.clone());
+                URGENT_LEN.fetch_add(1, Relaxed);
+            } else {
+                held(&READY).push_back(recording.clone());
+            }
             WORK.notify_one();
         }
     }
@@ -170,9 +176,25 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 /// stands at the first of them; a list still being recorded can wait. (Kept
 /// under [`READY`]'s lock.)
 static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Lock-free count of recordings currently waiting in [`URGENT`], checked
+/// between chunks so unsubmitted recordings yield immediately to submitted ones.
+static URGENT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn urgent_on() -> bool {
     crate::toggled!("VICTORY_THIN_URGENT")
+}
+
+/// Pops one recording from [`URGENT`] if any is waiting (non-blocking helper
+/// used by workers and by [`Recording::wait`] so `victory-submit` helps
+/// translate blocking urgent lists instead of sleeping idle).
+fn try_pop_urgent() -> Option<Arc<Recording>> {
+    if URGENT_LEN.load(Relaxed) == 0 {
+        return None;
+    }
+    let _ready = held(&READY);
+    let r = held(&URGENT).pop_front()?;
+    URGENT_LEN.fetch_sub(1, Relaxed);
+    Some(r)
 }
 
 /// The title submitted `recording`: if it waits among [`READY`], it is
@@ -186,6 +208,7 @@ fn hurry(recording: &Arc<Recording>) {
         && let Some(r) = ready.remove(at)
     {
         held(&URGENT).push_back(r);
+        URGENT_LEN.fetch_add(1, Relaxed);
         HURRIED.fetch_add(1, Relaxed);
     }
 }
@@ -508,11 +531,25 @@ impl Recording {
         self.done.load(Acquire)
     }
 
-    /// Waits until it is translated.
+    /// Waits until it is translated. While waiting on a non-translator thread
+    /// (such as `victory-submit`), helps translate any unstarted `URGENT`
+    /// recordings instead of sleeping idle.
     pub(crate) fn wait(&self) {
-        let mut inner = held(&self.inner);
         while !self.done() {
-            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+            if !TRANSLATOR.get()
+                && let Some(urgent) = try_pop_urgent()
+            {
+                urgent.picked();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| urgent.run())).is_err() {
+                    crate::host::fail(format_args!("a thread helping translate urgent lists panicked"));
+                }
+                crate::host::flush_retired_local();
+                continue;
+            }
+            let inner = held(&self.inner);
+            if !self.done() {
+                drop(self.moved.wait(inner).unwrap_or_else(|e| e.into_inner()));
+            }
         }
     }
 
@@ -521,11 +558,21 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Translates what there is. Unsubmitted recordings yield between chunks
+    /// when submitted `URGENT` recordings are waiting for a worker.
+    fn run(self: &Arc<Self>) {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
+                if self.submitted_at.load(Relaxed) == 0
+                    && URGENT_LEN.load(Relaxed) > 0
+                    && !inner.chunks.is_empty()
+                {
+                    drop(inner);
+                    held(&READY).push_back(self.clone());
+                    WORK.notify_one();
+                    return;
+                }
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     if inner.waiting_for_back {
@@ -630,6 +677,7 @@ fn start() {
                     loop {
                         // Submitted ones first ([`URGENT`], under the same lock).
                         if let Some(r) = held(&URGENT).pop_front() {
+                            URGENT_LEN.fetch_sub(1, Relaxed);
                             break r;
                         }
                         match ready.pop_front() {
@@ -673,13 +721,17 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+            if let Some(r) = &front.recording
+                && !r.done()
+            {
+                r.submitted_at.store(micros_now(), Relaxed);
+            }
             front.close();
             front.submitted = true;
             let recording = front.recording.clone();
             if let Some(r) = &recording
                 && !r.done()
             {
-                r.submitted_at.store(micros_now(), Relaxed);
                 hurry(r);
             }
             recording
@@ -1105,6 +1157,8 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64) {
     let (mut i, mut calls, mut closed, mut work) = (0, 0, false, 0);
     let mut skip = left();
+    #[cfg(windows)]
+    let mut state_hold = super::StateHold::acquire(list);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -1131,11 +1185,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
+                #[cfg(windows)]
+                drop(state_hold.take());
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
+                #[cfg(windows)]
+                {
+                    state_hold = super::StateHold::acquire(list);
+                }
             }
             CLOSE => {
+                #[cfg(windows)]
+                drop(state_hold.take());
                 super::close(list);
                 closed = true;
             }

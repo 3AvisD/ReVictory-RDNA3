@@ -1203,7 +1203,23 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let owned = bytes.to_vec();
+        // Deduplicate ID3D12RootSignature by (device, serialized blob) so PSOs
+        // sharing an identical root layout share the same COM pointer and do
+        // not wipe `State::host_args` or re-emit `SetGraphicsRootSignature`.
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        use windows::core::Interface;
+        static ROOT_CACHE: OnceLock<Mutex<HashMap<(usize, Vec<u8>), ID3D12RootSignature>>> = OnceLock::new();
+        let cache = ROOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (device.as_raw() as usize, owned.clone());
+        if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            return Ok((existing, owned));
+        }
+        let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let sig = map.entry(key).or_insert_with(|| created.clone()).clone();
+        Ok((sig, owned))
     }
 }
 

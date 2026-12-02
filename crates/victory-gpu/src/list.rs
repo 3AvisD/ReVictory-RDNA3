@@ -148,11 +148,65 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+#[cfg(windows)]
+thread_local! {
+    /// When `thin::translate` holds `List::state` for a whole chunk, stores
+    /// `(list_this, &mut State)` so `with_state` skips per-call mutex locking
+    /// and diagnostics QPC overhead across thousands of calls.
+    static HELD_STATE: std::cell::Cell<(This, *mut crate::draw::State)> =
+        const { std::cell::Cell::new((std::ptr::null(), std::ptr::null_mut())) };
+}
+
+/// Holds `List::state` for `this` on the current thread across a batch of
+/// translated calls (`thin::translate`).
+#[cfg(windows)]
+pub(crate) struct StateHold<'a> {
+    prev: (This, *mut crate::draw::State),
+    #[cfg(feature = "diagnostics")]
+    started: std::time::Instant,
+    _guard: std::sync::MutexGuard<'a, crate::draw::State>,
+}
+
+#[cfg(windows)]
+impl<'a> StateHold<'a> {
+    pub(crate) fn acquire(this: This) -> Option<Self> {
+        if this.is_null() {
+            return None;
+        }
+        // SAFETY: the title/thin stream passes one of our lists.
+        let mut guard = unsafe { (*this.cast::<List>()).state.lock().unwrap_or_else(|e| e.into_inner()) };
+        let ptr: *mut crate::draw::State = &mut *guard;
+        let prev = HELD_STATE.replace((this, ptr));
+        Some(Self {
+            prev,
+            #[cfg(feature = "diagnostics")]
+            started: std::time::Instant::now(),
+            _guard: guard,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StateHold<'_> {
+    fn drop(&mut self) {
+        HELD_STATE.set(self.prev);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded(self.started);
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
+    let (held_this, held_ptr) = HELD_STATE.get();
+    if held_this == this && !held_ptr.is_null() {
+        // SAFETY: `StateHold` on this thread exclusively holds `List::state`
+        // for `this` for the duration of this call (non-reentrant).
+        unsafe { f(list, &mut *held_ptr) };
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -355,11 +409,8 @@ fn cut(this: This, wait: ValueWait) {
         list.earlier.push(Part { waits, host: done });
     }
     // What the title set so far, on the new host list.
-    if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+    if list.host.is_some() {
+        with_state(this, |host, s| s.replay(host));
     }
 }
 
@@ -1537,14 +1588,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.defer_copy(dst as usize as *mut u8, src as usize as *const u8, len);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
@@ -1955,6 +1999,24 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        // SAFETY: the title passes a handle or null.
+        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        let n = count as usize;
+        if n <= 8 {
+            let mut stack = [0u64; 8];
+            let slice = if one_range != 0 && !handles.is_null() {
+                // SAFETY: the title passes the first handle.
+                let first = unsafe { *handles };
+                for (i, slot) in stack[..n].iter_mut().enumerate() {
+                    *slot = first + 128 * i as u64;
+                }
+                &stack[..n]
+            } else {
+                items(handles, count)
+            };
+            with_state(this, |list, s| s.set_targets(list, slice, depth));
+            return;
+        }
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
@@ -1962,8 +2024,6 @@ mod state {
         } else {
             items(handles, count).to_vec()
         };
-        // SAFETY: the title passes a handle or null.
-        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -2385,12 +2445,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the title's groups for this call, or ones carried
         // (`thin::rebuild`), or null.
-        if !syncs::batch_pfp() || syncs::groups_hold_parser(unsafe { groups::items(count, groups.cast()) }.as_deref()) {
+        let items = unsafe { groups::items(count, groups.cast()) };
+        if !syncs::batch_pfp() || syncs::groups_hold_parser(items.as_deref()) {
             with_state(this, |_, state| state.synced());
         } else {
             with_state(this, |_, state| state.waited_without_parser());
         }
-        if groups::on() && precise(list, count, groups.cast()) {
+        if groups::on() && precise(list, count, items.as_deref()) {
             return;
         }
         groups::drained();
@@ -2448,21 +2509,16 @@ fn texture_kind(resource: This) -> groups::Texture {
 /// Records the barriers `count` groups at `groups` ask for, if they can be
 /// made precise (counted either way); `false`: the caller drains.
 #[cfg(windows)]
-fn precise(list: &crate::host::HostList, count: u32, groups: *const groups::Group) -> bool {
+fn precise(list: &crate::host::HostList, count: u32, items: Option<&[groups::Item]>) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    // SAFETY: the title's groups for this call, or ones carried
-    // (`thin::rebuild`), or null.
-    let mut target_writes = false;
-    let plan = match unsafe { groups::items(count, groups) } {
+    let (plan, target_writes) = match items {
         Some(items) if groups::targets() && enhanced() => {
-            let plan = groups::plan_with(&items, true, true, texture_kind);
-            // (Counted: what would have been a drain for a target.)
-            target_writes = matches!(plan, groups::Plan::Global(_))
-                && groups::plan(&items, true, texture_kind) == groups::Plan::Drain(groups::Why::Target);
-            plan
+            let (plan, used_targets) = groups::plan_with_info(items, true, true, texture_kind);
+            let tw = used_targets && matches!(plan, groups::Plan::Global(_));
+            (plan, tw)
         }
-        Some(items) => groups::plan(&items, enhanced(), texture_kind),
-        None => groups::Plan::Drain(groups::Why::Uncarried),
+        Some(items) => (groups::plan(items, enhanced(), texture_kind), false),
+        None => (groups::Plan::Drain(groups::Why::Uncarried), false),
     };
     let plan = match plan {
         // (Made valid by the plan; never recorded otherwise: a barrier the
@@ -2613,11 +2669,8 @@ fn value_written(this: This, address: u64, value: u64) {
             let waits = std::mem::take(&mut list.gate);
             list.earlier.push(Part { waits, host: done });
         }
-        if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
+        if list.host.is_some() {
+            with_state(this, |host, s| s.replay(host));
         }
     }
     #[cfg(not(windows))]

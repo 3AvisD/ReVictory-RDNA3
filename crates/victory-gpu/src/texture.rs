@@ -1540,7 +1540,12 @@ impl PreludeUpload {
     /// `D3D12_RESOURCE_STATE_COPY_DEST`; with `card` ([`PreludeUpload::card`]),
     /// the old copy in `D3D12_RESOURCE_STATE_COPY_SOURCE`, and the list holds
     /// it until it has run.
-    pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList, card: Option<&CardCopy>) {
+    pub(crate) fn record(
+        &self,
+        cmd_list: &ID3D12GraphicsCommandList,
+        card: Option<&CardCopy>,
+        keep: &mut impl FnMut(&ID3D12Resource),
+    ) {
         use std::sync::atomic::Ordering::Relaxed;
         let texture = &self.copy.texture;
         let (mut on_card, mut uploaded) = (0u64, 0u64);
@@ -1548,7 +1553,7 @@ impl PreludeUpload {
         // levels, once, before the ones from title memory.
         let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((levels, bytes)) = prefill
-            && prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes)
+            && prefill_levels(cmd_list, &self.copy, levels, &bytes, keep)
         {
             crate::texlate::whole(self.resource);
         }
@@ -1610,11 +1615,11 @@ impl PreludeUpload {
 /// state) from `bytes`, laid out as the host lays out those subresources;
 /// its views show them from then on.
 fn prefill_levels(
-    host_list: &HostList,
     cmd_list: &ID3D12GraphicsCommandList,
     copy: &crate::resource::HostTexture,
     levels: u32,
     bytes: &[u8],
+    keep: &mut impl FnMut(&ID3D12Resource),
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(host) = host() else {
@@ -1640,7 +1645,7 @@ fn prefill_levels(
     };
     // SAFETY: the mapping holds `total` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
-    host_list.keep(&buffer);
+    keep(&buffer);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

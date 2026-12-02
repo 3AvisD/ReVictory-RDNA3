@@ -136,6 +136,10 @@ pub(crate) struct Shadow {
     /// - `> 0`: count of active flights / lane submissions holding this copy.
     /// - `-1`: an R2 early-prep worker holds exclusive early-copy access.
     early_state: std::sync::atomic::AtomicI32,
+    /// Allocation size of `buffer` when it is a plain resident `shared_buffer`
+    /// eligible to return to [`crate::host::give_shared_buffer`] on drop; `0`
+    /// otherwise.
+    shared_cap: u64,
 }
 
 /// Waiter synchronization for the rare case where the lane needs a `Shadow`
@@ -2006,6 +2010,28 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+thread_local! {
+    /// True while this thread is executing inside a [`wide_each`] worker job,
+    /// used by [`Shadow::take_all`] to avoid nesting `wide_each` onto an
+    /// already-saturated worker pool.
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct WideScope(bool);
+
+impl WideScope {
+    fn enter() -> Self {
+        let prev = IN_WIDE.with(|f| f.replace(true));
+        WideScope(prev)
+    }
+}
+
+impl Drop for WideScope {
+    fn drop(&mut self) {
+        IN_WIDE.with(|f| f.set(self.0));
+    }
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, using guided chunking: stride 1 for the first `threads * 2`
 /// items (preserving optimal load balance for `longest_first` refreshes) and
@@ -2024,6 +2050,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
+                let _in_wide = WideScope::enter();
                 loop {
                     let cur = next.load(Ordering::Relaxed);
                     if cur >= n {
@@ -3208,6 +3235,12 @@ impl Drop for Shadow {
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+        } else if self.shared_cap > 0
+            && !self.mapped
+            && self.gpu != 0
+            && crate::host::references(&self.buffer) == 1
+        {
+            crate::host::give_shared_buffer(self.buffer.clone(), self.data, self.shared_cap);
         }
     }
 }
@@ -3978,7 +4011,8 @@ impl Shadow {
         let recomp_synced = self.is_recomp_gpu_only_synced();
         let recomp_subrange = !recomp_synced
             && crate::recomp_mem::is_gpu_only_range_synced(address, len);
-        if self.gpu_only
+        if self.place.is_some()
+            || self.gpu_only
             || recomp_synced
             || recomp_subrange
             || crate::watch::gpu_only(address as usize, (address + len) as usize)
@@ -4053,6 +4087,7 @@ impl Shadow {
             init_synced: AtomicBool::new(false),
             recomp_dedicated_cache: AtomicU64::new(0),
             early_state: std::sync::atomic::AtomicI32::new(0),
+            shared_cap: 0,
         }
     }
 
@@ -4951,6 +4986,45 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// Lock-free fast subset of [`Shadow::nothing_new`]: returns `true` only
+    /// when `[address, address + len)` is provably unchanged without taking any
+    /// per-shadow locks (`pending` or `copied`). Safe to run on the submitting
+    /// thread across thousands of spans before sorting or waking refresh workers.
+    pub(crate) fn nothing_new_fast(&self, address: usize, len: usize) -> bool {
+        if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
+            return true;
+        }
+        if self.is_recomp_gpu_only_synced() {
+            crate::recomp_mem::note_refresh_skipped();
+            return true;
+        }
+        if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if self.pending_any.load(Ordering::Acquire) {
+            return false;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        let ranged = self.ranged(from, to);
+        if crate::watch::nothing_new_quick(from, to, ranged) == Some(true) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
@@ -5247,7 +5321,11 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let runs = if again_at.is_empty() || self.watched.load(Ordering::Relaxed) == GUARDED {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -5280,7 +5358,7 @@ impl Shadow {
         const LONG: usize = 512 << 10;
         const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < LONG || !crate::watch::light() || IN_WIDE.with(std::cell::Cell::get) {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
@@ -5361,6 +5439,7 @@ impl Shadow {
                 title.resize(to - from, 0);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                let mut dirty: Vec<(usize, usize)> = Vec::new();
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -5374,10 +5453,19 @@ impl Shadow {
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        let (a, b) = (at - start, next - start);
+                        match dirty.last_mut() {
+                            Some((_, end)) if *end == a => *end = b,
+                            _ => dirty.push((a, b)),
+                        }
                     }
                     at = next;
+                }
+                if !dirty.is_empty() {
+                    for &(a, b) in &dirty {
+                        self.changed(a, b);
+                    }
+                    self.card_changed_runs(dirty.into_iter());
                 }
             }
         });
@@ -5413,7 +5501,7 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -6405,12 +6493,15 @@ struct HeldFound {
 /// [`HeldFound::gone`] of a buffer's copy.
 const HELD_BUFFER: u64 = u64::MAX;
 
-/// [`Recent`] with the copy held.
+/// [`Recent`] with the copy held (supports both registered buffers via
+/// `gone == HELD_BUFFER` and buffer-free loose windows via `gone == LOOSE_GONE`).
 struct HeldRecent {
     start: u64,
     reach: u64,
     end: u64,
     at: (u64, u64),
+    gone: u64,
+    unsized_ask: bool,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -6420,7 +6511,7 @@ struct Held {
     frame: u64,
     round: u64,
     found: Vec<HeldFound>,
-    recent: [Option<HeldRecent>; 8],
+    recent: [Option<HeldRecent>; 16],
     next: usize,
     /// Something was kept since the last [`Held::clear`].
     kept: bool,
@@ -6505,14 +6596,29 @@ impl Held {
                 return Some((i, shadow));
             }
         }
+        let loose_gone = LOOSE_GONE.load(Ordering::SeqCst);
+        let fine_on = fine();
         let k = self.recent.iter().position(|r| {
-            r.as_ref().is_some_and(|r| r.shadow.is_some() && r.start <= address && address < r.reach && end <= r.end)
+            r.as_ref().is_some_and(|r| {
+                r.shadow.is_some()
+                    && r.start <= address
+                    && address < r.reach
+                    && end <= r.end
+                    && (r.gone == HELD_BUFFER
+                        || (r.gone == loose_gone
+                            && !(any && fine_on && len > 1)
+                            && (!fine_on || (len <= 1) == r.unsized_ask)))
+            })
         })?;
         let r = self.recent[k].as_mut()?;
         if stamp(r.start, r.reach - r.start) != Some(r.at) {
             return None;
         }
-        Some((FOUND_MOST + k, r.shadow.take()?))
+        let shadow = r.shadow.take()?;
+        if r.gone != HELD_BUFFER {
+            noted(&shadow, address, end, len <= 1);
+        }
+        Some((FOUND_MOST + k, shadow))
     }
 
     /// Puts back the copy [`Held::take`] took from `at` for the same ask, if
@@ -6558,11 +6664,25 @@ impl Held {
     }
 
     /// [`remember_recent`] for this thread's held answers.
-    fn remember_recent(&mut self, start: u64, reach: u64, end: u64, at: (u64, u64), shadow: &Arc<Shadow>) {
+    #[allow(clippy::too_many_arguments)]
+    fn remember_recent(
+        &mut self,
+        start: u64,
+        reach: u64,
+        end: u64,
+        at: (u64, u64),
+        gone: u64,
+        unsized_ask: bool,
+        shadow: &Arc<Shadow>,
+    ) {
         self.fresh();
         self.kept = true;
-        let renewed = HeldRecent { start, reach, end, at, shadow: Some(shadow.clone()) };
-        if let Some(slot) = self.recent.iter_mut().find(|r| r.as_ref().is_some_and(|r| r.start == start)) {
+        let renewed = HeldRecent { start, reach, end, at, gone, unsized_ask, shadow: Some(shadow.clone()) };
+        if let Some(slot) = self
+            .recent
+            .iter_mut()
+            .find(|r| r.as_ref().is_some_and(|r| r.start == start && r.gone == gone && r.unsized_ask == unsized_ask))
+        {
             *slot = Some(renewed);
             return;
         }
@@ -6751,8 +6871,17 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// translating thread, a copy it holds ([`HELD`]) is lent without touching
 /// the count every thread shares.
 pub(crate) fn find_with<T>(address: u64, len: u64, f: impl FnOnce(&Arc<Shadow>) -> T) -> Option<T> {
+    lookup_with(address, len, false, f)
+}
+
+/// [`find_any`], lending a held copy without touching its shared `Arc` refcount.
+pub(crate) fn find_any_with<T>(address: u64, len: u64, f: impl FnOnce(&Arc<Shadow>) -> T) -> Option<T> {
+    lookup_with(address, len, true, f)
+}
+
+fn lookup_with<T>(address: u64, len: u64, any: bool, f: impl FnOnce(&Arc<Shadow>) -> T) -> Option<T> {
     if quick_find() && held_here() {
-        let taken = HELD.with(|h| h.borrow_mut().take(address, len, false));
+        let taken = HELD.with(|h| h.borrow_mut().take(address, len, any));
         if let Some((at, shadow)) = taken {
             // (Lent out of the table: `f` may look up more, and keep more.)
             let out = f(&shadow);
@@ -6764,7 +6893,7 @@ pub(crate) fn find_with<T>(address: u64, len: u64, f: impl FnOnce(&Arc<Shadow>) 
             return Some(out);
         }
     }
-    lookup_slow(address, len, false).map(|shadow| f(&shadow))
+    lookup_slow(address, len, any).map(|shadow| f(&shadow))
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -6823,8 +6952,35 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     };
                     if let Some(reach) = reach {
                         if held {
-                            if let Some(at) = stamp(key.0, reach - key.0).filter(|_| recent_on() && reach > key.0) {
-                                HELD.with(|h| h.borrow_mut().remember_recent(key.0, reach, *entry_end, at, shadow));
+                            if recent_on() && reach > key.0 {
+                                if let Some(at) = stamp(key.0, reach - key.0) {
+                                    HELD.with(|h| {
+                                        h.borrow_mut().remember_recent(key.0, reach, *entry_end, at, HELD_BUFFER, false, shadow)
+                                    });
+                                } else {
+                                    // Buffers >= 256 MiB exceed `stamp`'s 16-scope limit:
+                                    // cache a 128 MiB slice around `address` so repeated
+                                    // offsets inside large heaps still hit `HELD.recent`.
+                                    const SLICE: u64 = 8 << SCOPE_SHIFT;
+                                    let sub_start = (address & !(SLICE - 1)).max(key.0);
+                                    let sub_reach = sub_start.saturating_add(SLICE).min(reach);
+                                    if sub_start <= address
+                                        && address < sub_reach
+                                        && let Some(at) = stamp(sub_start, sub_reach - sub_start)
+                                    {
+                                        HELD.with(|h| {
+                                            h.borrow_mut().remember_recent(
+                                                sub_start,
+                                                sub_reach,
+                                                *entry_end,
+                                                at,
+                                                HELD_BUFFER,
+                                                false,
+                                                shadow,
+                                            )
+                                        });
+                                    }
+                                }
                             }
                         } else {
                             remember_recent(key.0, reach, *entry_end, shadow);
@@ -6837,9 +6993,25 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             None => {
                 // (Counted under the lock: no buffer holds the range now.)
                 let at = stamp(address, len);
+                // If the grid window for this loose ask has zero overlapping
+                // registered buffers in `BUFFERS`, record its stamp so
+                // `loose_held` can cache the whole window in `HELD.recent`.
+                let free_window = if held && recent_on() {
+                    let grid = if len <= 1 { WINDOW } else { window() };
+                    let (w_start, w_len) = window_of(address, end, grid);
+                    let w_end = w_start.saturating_add(w_len);
+                    let overlaps_buf = map.range(..(w_end, 0)).rev().take(64).any(|(_, e)| e.end > w_start);
+                    if !overlaps_buf {
+                        stamp(w_start, w_len).map(|w_at| (w_start, w_end, w_at))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 drop(map);
                 if held {
-                    return loose_held(address, end, len, any, at);
+                    return loose_held(address, end, len, any, at, free_window);
                 }
                 return loose(address, end, len <= 1, any);
             }
@@ -6867,7 +7039,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         Arc::new(Shadow::placed(placed, key.0, buf_len, false, crate::inplace::tells()))
     } else {
         let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        let (buffer, data) = crate::host::take_shared_buffer(host()?, size, true)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{buf_len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -6908,6 +7080,9 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             );
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, buf_len);
+        if card.is_none() {
+            shadow.shared_cap = size;
+        }
         shadow.card = card;
         Arc::new(shadow)
     };
@@ -7351,13 +7526,29 @@ fn noted(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
 /// [`loose`] for a thread that holds what it finds ([`HELD`]): the window
 /// is kept with the ask where its range names it alone (`at`: the counts the
 /// ask was answered at, taken before).
-fn loose_held(address: u64, end: u64, len: u64, any: bool, at: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
+fn loose_held(
+    address: u64,
+    end: u64,
+    len: u64,
+    any: bool,
+    at: Option<(u64, u64)>,
+    free_window: Option<(u64, u64, (u64, u64))>,
+) -> Option<Arc<Shadow>> {
     let unsized_ask = len <= 1;
     let gone = LOOSE_GONE.load(Ordering::SeqCst);
     let shadow = loose(address, end, unsized_ask, any)?;
     let named = !(unsized_ask && tails()) && !(any && fine() && !unsized_ask);
     if named {
-        HELD.with(|h| h.borrow_mut().remember(address, len, at, gone, &shadow));
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h.remember(address, len, at, gone, &shadow);
+            if let Some((w_start, w_end, w_at)) = free_window {
+                let (s_start, s_len) = shadow.span();
+                if s_start as u64 == w_start && (s_start as u64).saturating_add(s_len as u64) == w_end {
+                    h.remember_recent(w_start, w_end, w_end, w_at, gone, unsized_ask, &shadow);
+                }
+            }
+        });
     }
     Some(shadow)
 }
@@ -7445,7 +7636,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 shadow.mapped = true;
                 Arc::new(shadow)
             } else {
-                let (buffer, data) = host()?.shared_buffer(len)?;
+                let (buffer, data) = crate::host::take_shared_buffer(host()?, len, true)?;
                 crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
                 // With room for windows on the card (`window_card_most`): shaders get a
                 // buffer there, and the one just made is the CPU's side.
@@ -7474,6 +7665,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 );
                 let mut shadow = Shadow::new(buffer, data, gpu, start, len);
                 shadow.window = true;
+                if card.is_none() {
+                    shadow.shared_cap = len;
+                }
                 shadow.card = card;
                 Arc::new(shadow)
             }
@@ -7553,31 +7747,69 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
+    let evicted = {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        let mut evicted = Vec::new();
+        if map.len() >= MANY {
+            // Held by the map alone (no list), its buffer by the copy alone (no
+            // slot shows it), and not asked for lately.
+            let gone_keys: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, (shadow, used))| {
+                    Arc::strong_count(shadow) <= 1
+                        && crate::host::references(&shadow.buffer) <= 1
+                        && *used + LATELY <= now
+                })
+                .map(|(&k, _)| k)
+                .collect();
+            for k in gone_keys {
+                if let Some((shadow, _)) = map.remove(&k) {
+                    evicted.push(shadow);
+                }
+            }
+        }
+        evicted
+    };
+    // Retire evicted exact shadows outside `EXACT.lock()` so their buffers
+    // safely recycle into `SHARED_RESIDENT_SPARE` once active flights finish.
+    for shadow in evicted {
+        crate::host::retire(shadow);
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    // Create or reuse the host buffer OUTSIDE `EXACT.lock()` so D3D12
+    // resource creation / `MakeResident` waits never stall concurrent workers.
+    let raw = len.next_multiple_of(256);
+    let alloc = if raw <= 4 << 20 { raw.next_power_of_two() } else { raw };
+    let (buffer, data) = crate::host::take_shared_buffer(host()?, alloc, true)?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)
+    let mut made = Shadow::new(buffer, data, gpu, address, len);
+    made.shared_cap = alloc;
+    let made = Arc::new(made);
+    let winner = {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        let now = *tick;
+        if let Some((existing, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            existing.used.store(crate::host::moment(), Ordering::Relaxed);
+            existing.clone()
+        } else {
+            map.insert((address, len), (made.clone(), now));
+            EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            OWN_MADE.fetch_add(1, Ordering::Relaxed);
+            made
+        }
+    };
+    Some(winner)
 }
 
 /// Copies of single views' bytes made since the start.

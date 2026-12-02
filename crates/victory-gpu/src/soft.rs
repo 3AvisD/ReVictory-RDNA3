@@ -961,11 +961,45 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
+    if bits_first() && (STAMPED.word(page / 64) & (1u64 << (page % 64))) == 0 {
+        return None;
+    }
     STAMPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&page)
         .copied()
+}
+
+/// Checks whether every stamped soft-table page in `[first, last)` satisfies
+/// `f(page, stamp)`. Uses the lock-free `STAMPED` bitmap to skip untouched
+/// words without acquiring `STAMPS.read()`.
+pub(crate) fn stamps_each(first: usize, last: usize, mut f: impl FnMut(usize, u64) -> bool) -> bool {
+    if first >= last || !ANY.load(Ordering::Acquire) {
+        return true;
+    }
+    if bits_first() {
+        let mut any_stamped = false;
+        for word in first / 64..last.div_ceil(64) {
+            let low = first.saturating_sub(word * 64).min(64);
+            let high = last.saturating_sub(word * 64).min(64);
+            let mask = if low >= high { 0 } else { (u64::MAX >> (64 - (high - low))) << low };
+            if STAMPED.word(word) & mask != 0 {
+                any_stamped = true;
+                break;
+            }
+        }
+        if !any_stamped {
+            return true;
+        }
+    }
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    for (&page, &stamp) in stamps.range(first..last) {
+        if !f(page, stamp) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The other views of the table's pages in `[start, end)` are made read-only
@@ -1065,37 +1099,6 @@ pub fn title_memory_asking(at: usize, len: usize, look: bool) -> u64 {
 /// For the runtime's tests: [`unchanged_since`].
 pub fn title_memory_unchanged(at: usize, len: usize, asked: u64) -> bool {
     unchanged_since(at, len, asked)
-}
-
-/// Pre-guards all soft-table alias views across a batch of `(from, to)` ranges
-/// (called once at the start of `Batch::refresh_spans` before parallel workers
-/// run) so contiguous 64 KiB pool blocks across the whole submission are
-/// coalesced into bulk `VirtualProtect` calls instead of one syscall per range.
-pub(crate) fn pre_guard_ranges(ranges: impl Iterator<Item = (usize, usize)>) {
-    if !ANY.load(Ordering::Acquire) || every_time() {
-        return;
-    }
-    let active: Vec<(usize, usize)> = ranges
-        .filter(|&(from, to)| from < to && any(from, to))
-        .collect();
-    if active.is_empty() {
-        return;
-    }
-    let answered = crate::watch::guard_soft_aliases_ranges(&active);
-    if answered.is_empty() {
-        return;
-    }
-    let (mut done, mut open) = (Vec::new(), Vec::new());
-    for (page, opened, covered) in answered {
-        if opened {
-            done.push(page / PAGE);
-        }
-        if !covered {
-            open.push(page / PAGE);
-        }
-    }
-    note_stamped(&done, Seen::Done);
-    note_stamped(&open, Seen::Open);
 }
 
 /// [`each_frame`]'s work, whatever the frame.

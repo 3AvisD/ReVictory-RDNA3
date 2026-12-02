@@ -89,7 +89,13 @@ skipping just the startup intro with `-SkipIntro`).
 
 ## Requirements
 
-- Windows 10 or 11, x64, a CPU with AVX2
+- Windows 10 or 11, x64, a CPU with AVX2. **On Windows 10** the in-box D3D12 runtime
+  stops at shader model 6.5 and refuses every pipeline (log: `the D3D12 runtime
+  refuses directly indexed descriptor heaps`). Get the
+  [D3D12 Agility SDK 1.621.0](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0)
+  (a `.nupkg` is a zip), and copy `build\native\bin\x64\D3D12Core.dll` and
+  `d3d12SDKLayers.dll` into a `D3D12` folder next to `victory.exe`; `victory.exe`
+  exports `D3D12SDKVersion`/`D3D12SDKPath` so the system loads it from there.
 - A Direct3D 12 GPU with Shader Model 6.6 and Mesh Shaders:
   - **AMD (Primary):** Radeon RX 9070 XT (16 GB) / RDNA 3 & 4
   - **NVIDIA (Work in Progress):** RTX 20+ (12 GB+ VRAM recommended; DLSS requires RTX 20+,

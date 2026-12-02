@@ -880,12 +880,29 @@ float sky_lit() {
     return sky_lit_of(title_light());
 }
 
-// The garbage of the probes' memory on AMD: pure hot magenta (R ~= B, G ~= 0).
-// Kept narrow enough that real violet/purple twilight sky light is not flagged.
+// Corrupted probe colours (`VICTORY_AMBIENT_FILTER`):
+// - 0: off
+// - 1: pure hot magenta (narrow enough that real violet/purple twilight sky
+//   is not flagged) and neon green
+// - 2 (default): also extreme neon blue
+#ifndef AMBIENT_FILTER
+#define AMBIENT_FILTER 2
+#endif
 bool garbage(float3 c) {
+#if AMBIENT_FILTER == 0
+    return false;
+#else
     float lo = min(c.r, c.b);
     float hi = max(c.r, c.b);
-    return c.g < 0.1 * lo && lo > 0.35 * hi && hi > 0.15;
+    bool magenta = c.g < 0.1 * lo && lo > 0.35 * hi && hi > 0.15;
+    bool green = c.g > 1.8 * max(c.r, c.b) && c.g > 0.05;
+#if AMBIENT_FILTER >= 2
+    bool blue = c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02;
+    return magenta || green || blue;
+#else
+    return magenta || green;
+#endif
+#endif
 }
 
 // The octave of a brightness among BINS (0: black, below 2^-16).
@@ -1852,10 +1869,24 @@ float energy(float3 c) {
 bool ok1(float v) { return !(isnan(v) || isinf(v)); }
 bool ok3(float3 v) { return !(any(isnan(v)) || any(isinf(v))); }
 
+#ifndef AMBIENT_FILTER
+#define AMBIENT_FILTER 2
+#endif
 bool garbage(float3 c) {
+#if AMBIENT_FILTER == 0
+    return false;
+#else
     float lo = min(c.r, c.b);
     float hi = max(c.r, c.b);
-    return c.g < 0.1 * lo && lo > 0.35 * hi && hi > 0.15;
+    bool magenta = c.g < 0.1 * lo && lo > 0.35 * hi && hi > 0.15;
+    bool green = c.g > 1.8 * max(c.r, c.b) && c.g > 0.05;
+#if AMBIENT_FILTER >= 2
+    bool blue = c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02;
+    return magenta || green || blue;
+#else
+    return magenta || green;
+#endif
+#endif
 }
 
 float title_light() { return asfloat(stats.Load(TITLE_AT)); }
@@ -2673,6 +2704,40 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// Probe garbage filter mode (`VICTORY_AMBIENT_FILTER`):
+/// - `0` / `off`: disabled;
+/// - `1`: hot magenta + neon green;
+/// - `2` (default): hot magenta + neon green + extreme neon blue.
+fn parse_ambient_filter(value: Option<&str>) -> u32 {
+    let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 2;
+    };
+    if s.eq_ignore_ascii_case("off") {
+        return 0;
+    }
+    match s.parse::<f32>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => {
+            if v < 0.5 {
+                0
+            } else if v < 1.5 {
+                1
+            } else {
+                2
+            }
+        }
+        _ => 2,
+    }
+}
+
+fn ambient_filter() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_ambient_filter(std::env::var("VICTORY_AMBIENT_FILTER").ok().as_deref());
+        tracing::info!(filter = mode, "probe colours taken as garbage (VICTORY_AMBIENT_FILTER)");
+        mode
+    })
+}
+
 /// The root signature of the passes and those of `parts` (the part's
 /// definition and entry point), compiled from `source`.
 fn pipelines_from<const N: usize>(
@@ -2680,10 +2745,15 @@ fn pipelines_from<const N: usize>(
     source: &str,
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
+    let filter = ambient_filter();
     let mut root: Option<ID3D12RootSignature> = None;
     let mut made = Vec::with_capacity(N);
     for (part, entry) in parts {
-        let code = crate::host::compile(&format!("#define {part}\n{source}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{source}"),
+            entry,
+            s!("cs_5_1"),
+        )?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -3694,5 +3764,26 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    #[test]
+    fn ambient_filter_modes_parse_and_compile() {
+        assert_eq!(parse_ambient_filter(None), 2);
+        assert_eq!(parse_ambient_filter(Some("0")), 0);
+        assert_eq!(parse_ambient_filter(Some("off")), 0);
+        assert_eq!(parse_ambient_filter(Some("1")), 1);
+        assert_eq!(parse_ambient_filter(Some("1.0")), 1);
+        assert_eq!(parse_ambient_filter(Some("2")), 2);
+        assert_eq!(parse_ambient_filter(Some("bad")), 2);
+        for mode in [0, 1, 2] {
+            crate::host::compile(&format!("#define RAISE\n#define AMBIENT_FILTER {mode}\n{SOURCE}"), s!("raise"), s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("RAISE mode {mode}: {e}"));
+            crate::host::compile(
+                &format!("#define SECONDARY_U32\n#define AMBIENT_FILTER {mode}\n{SOURCE_EXT}"),
+                s!("secondary_u32"),
+                s!("cs_5_1"),
+            )
+            .unwrap_or_else(|e| panic!("SECONDARY_U32 mode {mode}: {e}"));
+        }
     }
 }

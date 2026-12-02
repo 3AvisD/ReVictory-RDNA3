@@ -38,6 +38,28 @@ mod valu;
 
 type Why = &'static str;
 
+/// Pixel quad-read guard mode (`VICTORY_QUAD_GUARD`):
+/// - `None` (default): off;
+/// - `Some("1")`: guard DPP pixel quad reads (`quad_perm`);
+/// - `Some("2")`: guard DPP pixel quad reads plus pixel `ds_swizzle` quad reads.
+pub fn quad_guard_key() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_QUAD_GUARD").ok().as_deref().map(str::trim) {
+        Some("1") => Some("1"),
+        Some("2") => Some("2"),
+        _ => None,
+    })
+}
+
+/// Whether guarded DPP pixel quad reads are enabled (`VICTORY_QUAD_GUARD=1` or `2`).
+pub fn quad_guard_on() -> bool {
+    quad_guard_key().is_some()
+}
+
+fn quad_guard_swizzle_on() -> bool {
+    quad_guard_key() == Some("2")
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -6078,6 +6100,26 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel
     }
 
+    /// Reads a pixel quad lane, returning zero if that lane did not run this
+    /// block. A second quad read of `x` XORed with a fixed marker checks
+    /// whether the neighbour held a value produced in this branch
+    /// (`VICTORY_QUAD_GUARD`).
+    fn quad_read_guarded(&mut self, x: V, lanes: [u8; 4]) -> V {
+        let r = self.quad_read(x, lanes);
+        if !self.s.pixel || !quad_guard_on() || lanes == [0, 1, 2, 3] {
+            return r;
+        }
+        let c = self.cur;
+        let magic = self.s.m.i32(0x5AC3_1F27);
+        let marked = self.s.m.bin(c, Bin::Xor, x, magic);
+        let other = self.quad_read(marked, lanes);
+        let c = self.cur;
+        let expect = self.s.m.bin(c, Bin::Xor, r, magic);
+        let ran = self.s.m.cmp(c, pred::EQ, other, expect);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, ran, r, zero)
+    }
+
     /// `x` of the lane of this lane's quad that `lanes` names for each of
     /// the quad's four, by the host's quad operations.
     fn quad_read(&mut self, x: V, lanes: [u8; 4]) -> V {
@@ -6519,7 +6561,11 @@ impl<'a> Lower<'a> {
                 } else {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
-                self.quad_read(x, lanes)
+                if quad_guard_swizzle_on() {
+                    self.quad_read_guarded(x, lanes)
+                } else {
+                    self.quad_read(x, lanes)
+                }
             } else {
                 self.read_lane(x, src)
             };

@@ -1476,6 +1476,7 @@ pub(crate) fn ask_once_end() {
 pub(crate) fn wrote(at: usize, len: usize) {
     if len != 0 {
         note_our_write(at, len);
+        crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
@@ -4193,6 +4194,132 @@ fn protect_alias_was(g: &Guards, block: usize, claims: Option<&mut Claims>) -> (
     (false, false)
 }
 
+/// Coalesced batch version of [`protect_alias_was`] for a sorted, deduplicated
+/// slice of 64 KiB alias blocks. Returns a parallel `Vec<(now, guarded)>` with
+/// identical semantics to calling [`protect_alias_was`] on each block, while
+/// issuing one `VirtualProtect` per contiguous run of blocks (falling back to
+/// single-block `VirtualProtect` if a run crosses a view boundary or unexpected
+/// protection).
+fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut Claims>) -> Vec<(bool, bool)> {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let mut results = vec![(false, false); blocks.len()];
+    // Indices into `blocks` that are claimed, marked aliased + PROTECTED, and
+    // ready for RW->RO VirtualProtect. Because `blocks` is strictly ascending,
+    // `need_vp` is also strictly ascending.
+    let mut need_vp: Vec<usize> = Vec::new();
+    for (pos, &block) in blocks.iter().enumerate() {
+        if let Some(ref mut c) = claims
+            && !c.holds(block)
+            && !c.try_one(block)
+        {
+            continue;
+        }
+        if crate::soft::any(block * BLOCK, (block + 1) * BLOCK) {
+            results[pos] = (true, true);
+            continue;
+        }
+        g.aliased.insert(block);
+        if g.protected.contains(block) {
+            results[pos] = (true, true);
+            continue;
+        }
+        if g.left_alone(block) || g.rests(block, rest()) {
+            continue;
+        }
+        #[cfg(test)]
+        in_flight(Step::AliasFound);
+        PROTECTED.set(block);
+        #[cfg(test)]
+        in_flight(Step::AliasNoted);
+        if kernel_left_alone(block) {
+            PROTECTED.clear(block);
+            continue;
+        }
+        need_vp.push(pos);
+    }
+    let protect_one = |pos: usize, results: &mut [(bool, bool)]| {
+        let block = blocks[pos];
+        let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        // SAFETY: title view memory; only its protection changes.
+        let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+        guard_class(block, 1);
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(5, 1);
+            tally(8, started.elapsed().as_nanos() as u64);
+        }
+        if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+            #[cfg(test)]
+            in_flight(Step::AliasReadOnly);
+            g.protected.insert(block);
+            #[cfg(feature = "diagnostics")]
+            crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+            results[pos] = (true, false);
+            return;
+        }
+        if done {
+            // SAFETY: as above; restore unexpected protection.
+            unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
+        }
+        PROTECTED.clear(block);
+    };
+    let mut i = 0;
+    while i < need_vp.len() {
+        let mut j = i + 1;
+        while j < need_vp.len() && blocks[need_vp[j]] == blocks[need_vp[j - 1]] + 1 {
+            j += 1;
+        }
+        let run_len = j - i;
+        if run_len == 1 {
+            protect_one(need_vp[i], &mut results);
+        } else {
+            let from = blocks[need_vp[i]];
+            let mut old = 0;
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            // SAFETY: title view memory; only its protection changes.
+            let done = unsafe {
+                VirtualProtect(
+                    (from * BLOCK) as *const _,
+                    run_len * BLOCK,
+                    PAGE_READONLY,
+                    &mut old,
+                ) != 0
+            };
+            #[cfg(feature = "diagnostics")]
+            tally(8, started.elapsed().as_nanos() as u64);
+            if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+                guard_class(from, run_len);
+                #[cfg(feature = "diagnostics")]
+                tally(5, run_len as u64);
+                for &pos in &need_vp[i..j] {
+                    let block = blocks[pos];
+                    #[cfg(test)]
+                    in_flight(Step::AliasReadOnly);
+                    g.protected.insert(block);
+                    #[cfg(feature = "diagnostics")]
+                    crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+                    results[pos] = (true, false);
+                }
+            } else {
+                if done {
+                    // SAFETY: restore unexpected protection before single-block fallback.
+                    unsafe {
+                        VirtualProtect((from * BLOCK) as *const _, run_len * BLOCK, old, &mut old);
+                    }
+                }
+                for &pos in &need_vp[i..j] {
+                    protect_one(pos, &mut results);
+                }
+            }
+        }
+        i = j;
+    }
+    results
+}
+
 /// The pages of `[start, end)` the runtime's table shows (`crate::soft`)
 /// are never guarded (nothing is mapped there), so [`cover`] never makes
 /// their other views read-only: the title's page pool, a view of the same
@@ -4488,10 +4615,94 @@ fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize
         SOFT_ALIAS_LOOKS.add(2, quiet);
         return Vec::new();
     }
+    guard_soft_aliases_collected(pages, others, quiet)
+}
+
+/// Bulk version of [`guard_soft_aliases`] over many `(start, end)` ranges at
+/// once (used by `soft::look_again` and `Batch::refresh_spans` pre-guarding):
+/// gathers all unguarded soft-table pages across every range and issues ONE
+/// coalesced [`protect_aliases_batch`] call so contiguous 64 KiB pool blocks
+/// across the whole submission share a single `VirtualProtect` TLB shootdown.
+pub(crate) fn guard_soft_aliases_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, bool, bool)> {
+    if !view_guard() || ranges.is_empty() {
+        return Vec::new();
+    }
+    if !soft_guard_quick() {
+        let mut all = Vec::new();
+        for &(start, end) in ranges {
+            if start < end {
+                all.extend(guard_soft_aliases_as_before(start, end));
+            }
+        }
+        return all;
+    }
+    // Sort and merge overlapping/touching block-aligned ranges so no soft page
+    // is gathered twice.
+    let mut merged: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(s, e)| s < e)
+        .map(|&(s, e)| (s / BLOCK * BLOCK, e.div_ceil(BLOCK) * BLOCK))
+        .collect();
+    if merged.is_empty() {
+        return Vec::new();
+    }
+    merged.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..merged.len() {
+        if merged[r].0 <= merged[w].1 {
+            merged[w].1 = merged[w].1.max(merged[r].1);
+        } else {
+            w += 1;
+            merged[w] = merged[r];
+        }
+    }
+    merged.truncate(w + 1);
+
+    let mut pages: Vec<(usize, usize, usize)> = Vec::new();
+    let mut others: Vec<usize> = Vec::new();
+    let mut quiet = 0u64;
+    let free = soft_guard_free();
+    let mut tmp_pages: Vec<(usize, usize, usize)> = Vec::new();
+    let mut tmp_others: Vec<usize> = Vec::new();
+    for &(start, end) in &merged {
+        if free {
+            quiet += table_pages_unguarded(start, end, &mut tmp_pages, &mut tmp_others);
+        } else {
+            crate::inplace::shown_elsewhere_into(
+                start,
+                end,
+                |page| crate::soft::any(page, page + BLOCK),
+                &mut tmp_pages,
+                &mut tmp_others,
+            );
+        }
+        if !tmp_pages.is_empty() {
+            let base = others.len();
+            others.extend_from_slice(&tmp_others);
+            pages.extend(tmp_pages.iter().map(|&(page, first, count)| (page, base + first, count)));
+        }
+    }
+    SOFT_ALIAS_LOOKS.add(0, 1);
+    SOFT_ALIAS_LOOKS.add(1, pages.len() as u64 + quiet);
+    SOFT_ALIAS_LOOKS.add(3, quiet);
+    if pages.is_empty() {
+        SOFT_ALIAS_LOOKS.add(2, quiet);
+        return Vec::new();
+    }
+    guard_soft_aliases_collected(&pages, &others, quiet)
+}
+
+fn guard_soft_aliases_collected(
+    pages: &[(usize, usize, usize)],
+    others: &[usize],
+    mut quiet: u64,
+) -> Vec<(usize, bool, bool)> {
     install();
     let mut written = Vec::new();
     let mut each = |g: &Guards, mut claims: Option<&mut Claims>| {
-        for &(page, first, count) in pages.iter() {
+        let mut pending_pages: Vec<usize> = Vec::new();
+        let mut to_protect: Vec<usize> = Vec::new();
+        for (idx, &(_, first, count)) in pages.iter().enumerate() {
             let others = &others[first..first + count];
             // Every other view guarded for the table's pages already: nothing
             // to change, nothing to tell (see [`soft_guard_quick`]).
@@ -4504,12 +4715,30 @@ fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize
                 quiet += 1;
                 continue;
             }
+            pending_pages.push(idx);
+            for &other in others {
+                to_protect.push(other / BLOCK);
+            }
+        }
+        if pending_pages.is_empty() {
+            return;
+        }
+        // Sort & deduplicate alias blocks so we claim in ascending order
+        // (deadlock-free) and coalesce contiguous 64 KiB blocks into a single
+        // VirtualProtect syscall (1 TLB shootdown per contiguous run instead
+        // of 1 per 64 KiB block).
+        to_protect.sort_unstable();
+        to_protect.dedup();
+        let results = protect_aliases_batch(g, &to_protect, claims.as_deref_mut());
+        for idx in pending_pages {
+            let (page, first, count) = pages[idx];
+            let others = &others[first..first + count];
             let (mut covered, mut opened) = (true, false);
             for &other in others {
-                // Read-only since before (or a page of the table itself,
-                // which faults): nothing came through it unseen. (As found
-                // under the block's claim.)
-                let (now, guarded) = protect_alias_was(g, other / BLOCK, claims.as_deref_mut());
+                let block = other / BLOCK;
+                let (now, guarded) = to_protect
+                    .binary_search(&block)
+                    .map_or((false, false), |pos| results[pos]);
                 covered &= now;
                 opened |= now && !guarded;
             }
@@ -4673,12 +4902,13 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
         }
-        guard_class(from, to - from);
-        #[cfg(feature = "diagnostics")]
-        {
+        if done || to - from == 1 {
+            guard_class(from, to - from);
+            #[cfg(feature = "diagnostics")]
             tally(5, (to - from) as u64);
-            tally(8, started.elapsed().as_nanos() as u64);
         }
+        #[cfg(feature = "diagnostics")]
+        tally(8, started.elapsed().as_nanos() as u64);
         done
     };
     let note = |g: &Guards, from: usize, to: usize| {
@@ -4837,7 +5067,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
     #[cfg(test)]
     in_flight(Step::Opening);
-    for &block in blocks {
+    let unguard_one = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -4850,6 +5080,58 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+    };
+    if blocks.len() <= 1 {
+        for &block in blocks {
+            unguard_one(block);
+        }
+    } else {
+        // Coalesce contiguous 64 KiB blocks into one VirtualProtect call per run
+        // (with single-block fallback across view boundaries).
+        let sorted_buf;
+        let ordered: &[usize] = if blocks.windows(2).all(|w| w[0] < w[1]) {
+            blocks
+        } else {
+            let mut v = blocks.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            sorted_buf = v;
+            &sorted_buf
+        };
+        let mut i = 0;
+        while i < ordered.len() {
+            let mut j = i + 1;
+            while j < ordered.len() && ordered[j] == ordered[j - 1] + 1 {
+                j += 1;
+            }
+            let run_len = j - i;
+            if run_len == 1 {
+                unguard_one(ordered[i]);
+            } else {
+                let from = ordered[i];
+                let mut old = 0;
+                // SAFETY: blocks we made read-only.
+                let done = unsafe {
+                    VirtualProtect((from * BLOCK) as *const _, run_len * BLOCK, PAGE_READWRITE, &mut old) != 0
+                };
+                if done && matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                    for block in from..from + run_len {
+                        PROTECTED.clear(block);
+                    }
+                } else {
+                    if done {
+                        // SAFETY: restore unexpected protection before single-block fallback.
+                        unsafe {
+                            VirtualProtect((from * BLOCK) as *const _, run_len * BLOCK, old, &mut old);
+                        }
+                    }
+                    for &block in &ordered[i..j] {
+                        unguard_one(block);
+                    }
+                }
+            }
+            i = j;
+        }
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -5019,6 +5301,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         return;
     }
     note_our_write(at, len);
+    crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     let mode = page_writes();
     let end = at.saturating_add(len);
     // The runtime's table's pages there and at other addresses of the same
@@ -5033,7 +5316,16 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    if port_guard() {
+        let g = guards_shared();
+        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+        if pages {
+            WRITTEN[2].fetch_add(guarded, Relaxed);
+        }
+        if mode & 1 != 0 && guarded != 0 {
+            open_range_shared(&g, at, end);
+        }
+    } else {
         let g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
@@ -5361,6 +5653,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     note_our_write(at, len);
+    crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -5372,6 +5665,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     note_our_write(at, len);
+    crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -5399,6 +5693,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     if len != 0 {
         note_our_write(at, len);
+        crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     } else {
         note_global_our_write();
     }

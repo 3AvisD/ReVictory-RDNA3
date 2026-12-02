@@ -155,7 +155,7 @@ impl Lower<'_> {
         } else if let Dpp::Row { ctrl, .. } = dpp
             && self.helpers_read(quad)
         {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
             self.read_lane(x, src)
         };

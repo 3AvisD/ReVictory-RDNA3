@@ -1067,6 +1067,37 @@ pub fn title_memory_unchanged(at: usize, len: usize, asked: u64) -> bool {
     unchanged_since(at, len, asked)
 }
 
+/// Pre-guards all soft-table alias views across a batch of `(from, to)` ranges
+/// (called once at the start of `Batch::refresh_spans` before parallel workers
+/// run) so contiguous 64 KiB pool blocks across the whole submission are
+/// coalesced into bulk `VirtualProtect` calls instead of one syscall per range.
+pub(crate) fn pre_guard_ranges(ranges: impl Iterator<Item = (usize, usize)>) {
+    if !ANY.load(Ordering::Acquire) || every_time() {
+        return;
+    }
+    let active: Vec<(usize, usize)> = ranges
+        .filter(|&(from, to)| from < to && any(from, to))
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let answered = crate::watch::guard_soft_aliases_ranges(&active);
+    if answered.is_empty() {
+        return;
+    }
+    let (mut done, mut open) = (Vec::new(), Vec::new());
+    for (page, opened, covered) in answered {
+        if opened {
+            done.push(page / PAGE);
+        }
+        if !covered {
+            open.push(page / PAGE);
+        }
+    }
+    note_stamped(&done, Seen::Done);
+    note_stamped(&open, Seen::Open);
+}
+
 /// [`each_frame`]'s work, whatever the frame.
 fn look_again() {
     // (Left in the set until stamped: see [`settle`].)
@@ -1074,16 +1105,37 @@ fn look_again() {
     if waiting.is_empty() {
         return;
     }
+    let active: Vec<usize> = waiting
+        .iter()
+        .map(|w| w.0)
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    if active.is_empty() {
+        settle(&waiting, |_| false);
+        return;
+    }
+    let ranges: Vec<(usize, usize)> = active
+        .iter()
+        .map(|&page| (page * PAGE, (page + 1) * PAGE))
+        .collect();
+    let answered = crate::watch::guard_soft_aliases_ranges(&ranges);
     let (mut done, mut guarded_by_another, mut still) = (Vec::new(), Vec::new(), Vec::new());
-    for &(page, _) in waiting.iter().filter(|w| SOFT.get(w.0)) {
+    let mut ai = 0usize;
+    for &page in &active {
         let at = page * PAGE;
-        let answered = crate::watch::guard_soft_aliases(at, at + PAGE);
-        if answered.is_empty() {
+        while ai < answered.len() && answered[ai].0 < at {
+            ai += 1;
+        }
+        let start_ai = ai;
+        while ai < answered.len() && answered[ai].0 == at {
+            ai += 1;
+        }
+        if start_ai == ai {
             guarded_by_another.push(page);
             continue;
         }
         done.push(page);
-        if answered.iter().any(|a| !a.2) {
+        if answered[start_ai..ai].iter().any(|a| !a.2) {
             still.push(page);
         }
     }

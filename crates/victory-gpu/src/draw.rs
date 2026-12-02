@@ -2348,7 +2348,7 @@ impl State {
         // given these same ones last, with nothing changed since that the
         // copies found and brought up to date for them depend on
         // ([`memo_on`]).
-        let now = MemoStamp::now(list);
+        let now = MemoStamp::now_buffer(list);
         let same = |(slots, vertex, stamp): &(u32, [VertexView; 32], MemoStamp)| {
             *slots == p.slots && *stamp == now && (0..32).all(|s| p.slots & 1 << s == 0 || vertex[s] == self.vertex[s])
         };
@@ -2381,7 +2381,7 @@ impl State {
                     l.quiet().IASetVertexBuffers(0, Some(&views[..count]));
                 }
             }
-            self.host_vertex = Some((p.slots, self.vertex, MemoStamp { epoch: list.epoch(), ..now }));
+            self.host_vertex = Some((p.slots, self.vertex, MemoStamp { epoch: list.buffer_epoch(), ..now }));
             memo_count(Memo::Vertex, false);
         }
         if indexed {
@@ -2400,7 +2400,7 @@ impl State {
                 };
                 // SAFETY: an open list; the view names a live host buffer.
                 unsafe { l.quiet().IASetIndexBuffer(Some(&view)) };
-                self.host_index = Some((v, MemoStamp { epoch: list.epoch(), ..now }));
+                self.host_index = Some((v, MemoStamp { epoch: list.buffer_epoch(), ..now }));
                 memo_count(Memo::Index, false);
             }
         }
@@ -5134,6 +5134,7 @@ impl State {
         stores: bool,
         tested_depth: usize,
         now: &mut MemoStamp,
+        buf_epoch: &mut u64,
     ) {
         // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -5143,10 +5144,20 @@ impl State {
         // the view made each time). Most entries of most draws (105,925 of
         // 185,417 a frame, play-1127-1026), each a view looked up and copied
         // for nothing (4 % of the translating threads' time).
+        if kept
+            && kind == ResourceType::Cbv
+            && entry_quick
+            && host.made_from(index, words)
+            && let Some(size) = crate::descriptor::inline_constant_size(words)
+        {
+            crate::port_cbv::in_place(size);
+            host.tabled_in(index, false, frame);
+            return;
+        }
         if !(kept && kind == ResourceType::Cbv)
             && entry_quick
             && host.made_from(index, words)
-            && let Some(texture) = self.entry_done(*now, kind, words, stores, tested_depth)
+            && let Some(texture) = self.entry_done(*now, *buf_epoch, kind, words, stores, tested_depth)
         {
             host.tabled_in(index, texture, frame);
             return;
@@ -5164,6 +5175,7 @@ impl State {
             }
             self.entry_readable(list, kind, handle, words, &view);
             now.epoch = list.epoch();
+            *buf_epoch = list.buffer_epoch();
             now.copies = crate::shadow::copies_changed();
             // Up to date by this draw: not the texture pass's to make.
             host.tabled_in(index, crate::descriptor::host::is_texture_view(&view), frame);
@@ -5293,14 +5305,16 @@ impl State {
     fn entry_done(
         &mut self,
         now: MemoStamp,
+        buf_epoch: u64,
         kind: ResourceType,
         words: [u32; 3],
         stores: bool,
         tested_depth: usize,
     ) -> Option<bool> {
         let key = (words, kind, stores, tested_depth);
-        let &(stamp, depth, texture) = self.entries_ready.get(&key)?;
-        if stamp != now {
+        let &(stamp, depth, texture, tex_epoch) = self.entries_ready.get(&key)?;
+        let expected_epoch = if tex_epoch { now.epoch } else { buf_epoch };
+        if stamp.epoch != expected_epoch || stamp.copies != now.copies || stamp.moment != now.moment {
             return None;
         }
         if depth {
@@ -5314,9 +5328,12 @@ impl State {
         let tested = TESTED_DEPTH.get();
         let key = (words, kind, STORES.get(), tested.0);
         let now = MemoStamp::now(list);
+        let buf_epoch = list.buffer_epoch();
         if memo_on()
-            && let Some(&(stamp, depth, _)) = self.entries_ready.get(&key)
-            && stamp == now
+            && let Some(&(stamp, depth, _, tex_epoch)) = self.entries_ready.get(&key)
+            && stamp.epoch == if tex_epoch { now.epoch } else { buf_epoch }
+            && stamp.copies == now.copies
+            && stamp.moment == now.moment
         {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
@@ -5325,7 +5342,7 @@ impl State {
             return;
         }
         TESTED_DEPTH.set((tested.0, false));
-        readable(list, kind, view);
+        let tex_epoch = readable(list, kind, view);
         let depth = TESTED_DEPTH.get().1;
         TESTED_DEPTH.set((tested.0, tested.1 || depth));
         // SAFETY: as in `table_entry`.
@@ -5334,7 +5351,8 @@ impl State {
         // came from: not kept.
         if after == words {
             let texture = crate::descriptor::host::is_texture_view(view);
-            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth, texture));
+            let epoch = if tex_epoch { list.epoch() } else { list.buffer_epoch() };
+            self.entries_ready.note(key, (MemoStamp { epoch, ..now }, depth, texture, tex_epoch));
         }
         memo_count(Memo::Entry, false);
     }
@@ -5344,7 +5362,7 @@ impl State {
     /// found before, and its range is noted already. A copy in upload
     /// memory is made every time.
     fn root_view_ready(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
-        let now = MemoStamp::now(list);
+        let now = MemoStamp::now_buffer(list);
         let known = self.root_views.iter().position(|r| (r.0, r.1) == (address, srv));
         if memo_on()
             && let Some(&(_, _, stamp, gpu, _len)) = known.map(|at| &self.root_views[at])
@@ -5357,7 +5375,7 @@ impl State {
         }
         let found = root_view(list, address, srv);
         memo_count(Memo::RootView, false);
-        let kept = found.filter(|&(_, len)| len != 0).map(|(gpu, len)| (address, srv, MemoStamp { epoch: list.epoch(), ..now }, gpu, len));
+        let kept = found.filter(|&(_, len)| len != 0).map(|(gpu, len)| (address, srv, MemoStamp { epoch: list.buffer_epoch(), ..now }, gpu, len));
         match (known, kept) {
             (Some(at), Some(kept)) => self.root_views[at] = kept,
             (Some(at), None) => {
@@ -5456,6 +5474,7 @@ impl State {
         }
         if !plan.direct.is_empty() {
             let mut now = MemoStamp::now(list);
+            let mut buf_epoch = list.buffer_epoch();
             let frame = now.moment >> 32;
             let entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
             let stores = STORES.get();
@@ -5501,6 +5520,7 @@ impl State {
                     stores,
                     tested_depth,
                     &mut now,
+                    &mut buf_epoch,
                 );
             }
         }
@@ -6694,6 +6714,10 @@ impl MemoStamp {
     fn now(list: &HostList) -> Self {
         MemoStamp { epoch: list.epoch(), copies: crate::shadow::copies_changed(), moment: crate::host::moment() }
     }
+
+    fn now_buffer(list: &HostList) -> Self {
+        MemoStamp { epoch: list.buffer_epoch(), copies: crate::shadow::copies_changed(), moment: crate::host::moment() }
+    }
 }
 
 /// Root views kept by a list ([`State::root_view_ready`]).
@@ -6739,11 +6763,11 @@ impl EntriesReady {
         (u64::from(a) << 32 | u64::from(b), u64::from(c) | (kind_bits << 32) | (u64::from(stores) << 43), tested)
     }
 
-    fn get(&self, key: &([u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool, bool)> {
+    fn get(&self, key: &([u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool, bool, bool)> {
         self.0.get(&Self::key(*key))
     }
 
-    fn note(&mut self, key: ([u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool, bool)) {
+    fn note(&mut self, key: ([u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool, bool, bool)) {
         let key = Self::key(key);
         if self.0.capacity() == 0
             && let Some(kept) = rooms().then(|| ROOMS.lock().unwrap_or_else(|e| e.into_inner()).pop()).flatten()
@@ -6767,7 +6791,7 @@ impl EntriesReady {
     }
 }
 
-type EntryMap = std::collections::HashMap<EntryKey, (MemoStamp, bool, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+type EntryMap = std::collections::HashMap<EntryKey, (MemoStamp, bool, bool, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
 /// Maps of [`EntriesReady`] whose list went, kept for the next to need one
 /// (`VICTORY_MEMO_ROOMS`, on; `0`: let go with their list, as before).
@@ -7071,17 +7095,19 @@ fn listed_ready(
     let was = (listed.ready, listed.tabled);
     if let Some(kind) = kind {
         let tested = TESTED_DEPTH.get();
-        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+        let listed_epoch = if listed.texture { list.epoch() } else { list.buffer_epoch() };
+        if kind == ResourceType::Srv && listed.ready.0 == listed_epoch && listed.ready.1 == tested.0 {
             if listed.ready.2 {
                 TESTED_DEPTH.set((tested.0, true));
             }
         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
             TESTED_DEPTH.set((tested.0, false));
-            readable(list, kind, &view);
+            let tex_epoch = readable(list, kind, &view);
             let depth = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((tested.0, tested.1 || depth));
             if kind == ResourceType::Srv {
-                listed.ready = (list.epoch(), tested.0, depth);
+                let epoch = if listed.texture || tex_epoch { list.epoch() } else { list.buffer_epoch() };
+                listed.ready = (epoch, tested.0, depth);
             }
         }
     }
@@ -7100,7 +7126,7 @@ fn listed_ready(
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -7171,6 +7197,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     );
                 }
             }
+            true
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -7181,8 +7208,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -7659,8 +7687,8 @@ mod memo_tests {
         let stamp = MemoStamp { epoch: 7, copies: 3, moment: 1 };
         let mut ready = EntriesReady::default();
         let key = ([5u32, 6, 7], ResourceType::Srv, true, 0usize);
-        ready.note(key, (stamp, true, false));
-        assert_eq!(ready.get(&key), Some(&(stamp, true, false)));
+        ready.note(key, (stamp, true, false, false));
+        assert_eq!(ready.get(&key), Some(&(stamp, true, false, false)));
         for other in [
             ([6, 5, 7], ResourceType::Srv, true, 0),
             ([5, 6, 8], ResourceType::Srv, true, 0),
@@ -7673,16 +7701,16 @@ mod memo_tests {
         ready.remove(&key);
         assert_eq!(ready.get(&key), None);
         for rec in 0..EntriesReady::MOST as u32 {
-            ready.note(([1, rec, 3], ResourceType::Srv, true, 0), (stamp, false, true));
+            ready.note(([1, rec, 3], ResourceType::Srv, true, 0), (stamp, false, true, true));
         }
         assert_eq!(ready.0.len(), EntriesReady::MOST);
         // One known is noted again in place; a new one past the bound lets
         // the others go.
-        ready.note(([1, 0, 3], ResourceType::Srv, true, 0), (stamp, true, true));
+        ready.note(([1, 0, 3], ResourceType::Srv, true, 0), (stamp, true, true, true));
         assert_eq!(ready.0.len(), EntriesReady::MOST);
-        ready.note(key, (stamp, false, true));
+        ready.note(key, (stamp, false, true, true));
         assert_eq!(ready.0.len(), 1);
-        assert_eq!(ready.get(&key), Some(&(stamp, false, true)));
+        assert_eq!(ready.get(&key), Some(&(stamp, false, true, true)));
     }
 
     /// Entries put in and taken out over and over never grow the map past
@@ -7697,7 +7725,7 @@ mod memo_tests {
         // put in order.
         let full = EntriesReady::MOST as u32 - 1;
         for n in 0..400_000u32 {
-            ready.note(key(n), (stamp, false, false));
+            ready.note(key(n), (stamp, false, false, false));
             if n >= full {
                 ready.remove(&key(n - full));
             }
@@ -7717,14 +7745,14 @@ mod memo_tests {
         let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
         let mut ready = EntriesReady::default();
         for n in 0..1000u32 {
-            ready.note(([1, n, 3], ResourceType::Srv, false, 0), (stamp, false, false));
+            ready.note(([1, n, 3], ResourceType::Srv, false, 0), (stamp, false, false, false));
         }
         let kept = super::ROOM_COUNTS[1].load(Relaxed);
         drop(ready);
         assert!(super::ROOM_COUNTS[1].load(Relaxed) > kept || super::ROOMS.lock().unwrap().len() >= super::ROOMS_MOST);
         let taken = super::ROOM_COUNTS[0].load(Relaxed);
         let mut next = EntriesReady::default();
-        next.note(([1, 0, 3], ResourceType::Srv, false, 0), (stamp, false, false));
+        next.note(([1, 0, 3], ResourceType::Srv, false, 0), (stamp, false, false, false));
         assert_eq!(next.0.len(), 1, "taken empty");
         assert!(super::ROOM_COUNTS[0].load(Relaxed) > taken || next.0.capacity() > 0);
     }

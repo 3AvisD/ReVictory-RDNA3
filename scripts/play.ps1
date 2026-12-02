@@ -322,8 +322,8 @@ try {
             $line = "victory.exe exited with $hex ($how); it was $victory"
             Write-Host $line
             if ($Log) {
-                $stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'")
-                Add-Content -Path $settings.VICTORY_LOG_FILE -Value "$stamp  INFO play.ps1: $line" -Encoding utf8
+                $stamp = (Get-Date).ToString('HH:mm:ss.fff')
+                Add-Content -Path $settings.VICTORY_LOG_FILE -Value "$stamp INFO  [play] $line" -Encoding utf8
             }
         }
     }

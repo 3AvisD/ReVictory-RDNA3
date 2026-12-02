@@ -84,6 +84,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+mod card_pool;
+#[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
@@ -134,6 +136,8 @@ mod others;
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod watchdraw;
+#[cfg(windows)]
+pub mod recomp_mem;
 #[cfg(windows)]
 mod texback;
 

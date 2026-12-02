@@ -154,6 +154,12 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_LEGACY_MUL=");
             bytes.extend_from_slice(form.as_bytes());
         }
+        // Guarded pixel quad reads (`VICTORY_QUAD_GUARD=1` or `2`), only when
+        // enabled so existing caches keep their key.
+        if let Some(mode) = victory_shader::emit::quad_guard_key() {
+            bytes.extend_from_slice(b"VICTORY_QUAD_GUARD=");
+            bytes.extend_from_slice(mode.as_bytes());
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

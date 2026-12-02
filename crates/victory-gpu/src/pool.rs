@@ -504,7 +504,7 @@ impl<B: Clone> Pool<B> {
             if !ripe.is(self.blocks[i].as_ref()?) {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
-                    tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
             let empty = self.empty_blocks();
@@ -945,6 +945,7 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
     static SHOWN: AtomicU64 = AtomicU64::new(0);
     if into > 0 && SHOWN.fetch_add(1, Ordering::Relaxed) < 40 {
         tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
             into = format_args!("{into:#x}"),
             piece_start = format_args!("{:#x}", piece.start),
             piece_len = format_args!("{:#x}", piece.len),
@@ -1125,7 +1126,7 @@ fn ripener(device: ID3D12Device) {
                     drop(pool);
                     let n = RIPENED.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
-                        tracing::info!("blocks of textures made ahead beside the takers (VICTORY_POOL_RIPENER): {n}");
+                        tracing::info!(target: victory_core::logging::STATS_TARGET, "blocks of textures made ahead beside the takers (VICTORY_POOL_RIPENER): {n}");
                     }
                 }
                 None => {

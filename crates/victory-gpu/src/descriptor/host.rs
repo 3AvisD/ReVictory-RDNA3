@@ -107,7 +107,7 @@ struct Made {
 impl Made {
     const LOCKS: u32 = 14;
     /// Locks on lines of their own, at most (fewer for a heap of fewer slots).
-    const PADDED: u32 = 12;
+    const PADDED: u32 = 14;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
@@ -3707,6 +3707,18 @@ impl HostHeap {
         if key == 0 || self.made.get(index) != Some(key) {
             return false;
         }
+        // Lock-free seqlock fast path: every writer under `made.lock` clears
+        // `quick[index] = 0` before altering `made`/`kept` and publishes `key`
+        // (Release) only after both are settled. Avoids contending on
+        // `made.lock(index)` across all translating threads under
+        // `VICTORY_SHOW_AFTER=1` for already-made slots.
+        if quick_mirror()
+            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            && self.keeps(index)
+            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+        {
+            return true;
+        }
         let _made = self.made.lock(index);
         self.made.get(index) == Some(key) && self.keeps(index)
     }
@@ -4931,6 +4943,60 @@ impl HostHeap {
         stale
     }
 
+    /// Fast-path [`HostHeap::note_buffer_with`] for a buffer view whose
+    /// [`BufferMeta`] was already computed or cached in [`MirrorCache`]:
+    /// skips texture checks, placed-view parsing, and redundant `view_stride`/
+    /// `view_kind`/`view_address`/`view_size` parses.
+    fn note_buffer_meta(&self, index: u32, meta: BufferMeta, seen: bool, note_change: bool) {
+        if self.sampler {
+            return;
+        }
+        if self.queued.may(index) {
+            self.queue_texture(index, false, seen, crate::frame::current());
+        }
+        let in_spans = |index: u32| {
+            let bit = 1u64 << (index % 64);
+            self.spanned
+                .0
+                .get(index as usize / 64)
+                .is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+        };
+        if !in_spans(index) && spans_quick() {
+            bump(&SPANS_QUICK[0], 2);
+        } else {
+            bump(&SPANS_QUICK[1], 3);
+            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.forget(index);
+            self.spanned.remove(index);
+        }
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            use victory_shader::emit::{VIEW_ADDRESSES, VIEW_SIZES};
+            const _: () = assert!(VIEW_ADDRESSES.is_multiple_of(8));
+            // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read
+            // it while we write (each word is one the slot had or has).
+            unsafe {
+                (*data as *mut u32)
+                    .add(index as usize)
+                    .write_volatile(meta.stride.unwrap_or(0) | meta.kind);
+                let at = (*data + VIEW_ADDRESSES as usize) as *mut u64;
+                let sizes = (*data + VIEW_SIZES as usize) as *mut u32;
+                at.add(index as usize).write_volatile(meta.address);
+                sizes.add(index as usize).write_volatile(meta.size);
+            }
+        }
+        let was = if meta.stride.is_some() {
+            self.buffers.put(index);
+            true
+        } else {
+            self.buffers.remove(index)
+        };
+        if was && note_change {
+            self.changed.put(index);
+        }
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned).
     ///
@@ -5592,9 +5658,228 @@ impl HostHeap {
         if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
             return None;
         }
+        // Fast path for `for_draw` buffer views already cached in this thread's
+        // `MirrorCache`: checks `MIRROR_CACHE` + lock-free `record_live` BEFORE
+        // calling `view_at(i, generation)` (avoiding `VIEWS` lookup on ~55k
+        // hits/frame), then takes `self.made.lock(index)` only for the final
+        // copy + metadata commit.
+        if tag == VIEW_TAG
+            && for_draw
+            && !self.sampler
+            && mirror_cache_on()
+            && let Some(view) = self.mirror_cached_buffer_hit(index, key, i, generation, note_change)
+        {
+            return Some(view);
+        }
+        // Look up the view record outside `self.made.lock(index)` so readers do
+        // not serialize on the slot mutex during `VIEWS` lookups or TLS cache
+        // preparation.
+        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        if let Some(view) = view {
+            if for_draw
+                && !self.sampler
+                && mirror_cache_on()
+                && self.mirror_cached_buffer_fill(index, key, &view, note_change)
+            {
+                return Some(view);
+            }
+            return self.mirror_inner_locked(index, handle, key, for_draw, note_change, Some(view));
+        }
+        self.mirror_inner_locked(index, handle, key, for_draw, note_change, None)
+    }
+
+    /// Commits a prepared [`MirrorCache`] entry into slot `index` under
+    /// `self.made.lock(index)`.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_cached_buffer(
+        &self,
+        index: u32,
+        key: u64,
+        twinned: bool,
+        meta: BufferMeta,
+        kept: &Kept,
+        src: D3D12_CPU_DESCRIPTOR_HANDLE,
+        src_twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+        note_change: bool,
+        hit: bool,
+    ) {
+        let Some(host) = host() else { return };
+        let dst = self.cpu(index);
+        let dst_twin = (index < self.twins.len() as u32).then(|| self.cpu(self.raw + index));
+        let _held = self.made.lock(index);
+        if self.made.get(index).unwrap_or(0) == key {
+            return;
+        }
+        self.note_buffer_meta(index, meta, true, note_change);
+        self.quick_is(index, 0);
+        self.made.set(index, key);
+        // SAFETY: a slot of a heap the card does not see, and one of ours.
+        unsafe {
+            host.device
+                .CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if twinned && let Some(dst_twin) = dst_twin {
+                host.device
+                    .CopyDescriptorsSimple(1, dst_twin, src_twin, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+        }
+        if hit {
+            bump(&MIRROR_HITS, 4);
+        }
+        if keep_lent() {
+            self.keep_ref(index, kept.as_ref());
+        } else {
+            self.keep(index, kept.clone());
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let now = crate::host::coarse_ms() as u32;
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+            if twinned
+                && let Some(written) = self.written.get((self.raw + index) as usize)
+            {
+                written.store(now, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if twinned {
+            if let Some(shown) = self.twins.get(index as usize) {
+                shown.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            self.clear_twin(index);
+        }
+        self.quick_is(index, key);
+    }
+
+    /// Zero-`view_at` fast path for `for_draw` buffer views already present in
+    /// this thread's [`MirrorCache`].
+    fn mirror_cached_buffer_hit(
+        &self,
+        index: u32,
+        key: u64,
+        i: u32,
+        generation: u32,
+        note_change: bool,
+    ) -> Option<View> {
+        MIRROR_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let cache = cache.as_mut()?;
+            let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
+            if cache.round != round {
+                cache.round = round;
+                cache.begun = crate::frame::current();
+                let old = std::mem::take(&mut cache.made);
+                if !old.is_empty() {
+                    crate::host::later(move || drop(old));
+                }
+                return None;
+            }
+            let (place, twinned, made_at, kept, meta, view) = cache.made.get(&key)?;
+            if !super::record_live(i, generation) {
+                return None;
+            }
+            if crate::shadow::copies_stamp(meta.stamp_range.0, meta.stamp_range.1.max(1)) != Some(*made_at) {
+                return None;
+            }
+            self.commit_cached_buffer(
+                index,
+                key,
+                *twinned,
+                *meta,
+                kept,
+                cache.slot(*place),
+                cache.slot(*place + 1),
+                note_change,
+                true,
+            );
+            Some(view.clone())
+        })
+    }
+
+    /// Miss/refill path for `for_draw` buffer views backed by this thread's
+    /// [`MirrorCache`]: runs `make_twinned` and `BufferMeta` parsing completely
+    /// outside `self.made.lock(index)`.
+    fn mirror_cached_buffer_fill(&self, index: u32, key: u64, view: &View, note_change: bool) -> bool {
+        if matches!(
+            view,
+            View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_)
+        ) || matches!(view, View::Placed(_, r, _) if r[0] != 1)
+        {
+            return false;
+        }
+        let Some((address, len)) = mirror_cache_range(view) else {
+            return false;
+        };
+        let Some(stamp) = crate::shadow::copies_stamp(address, len.max(1)) else {
+            return false;
+        };
+        MIRROR_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.is_none() {
+                *cache = MirrorCache::new();
+            }
+            let Some(cache) = cache.as_mut() else {
+                return false;
+            };
+            let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
+            if cache.round != round {
+                cache.round = round;
+                cache.begun = crate::frame::current();
+                let old = std::mem::take(&mut cache.made);
+                if !old.is_empty() {
+                    crate::host::later(move || drop(old));
+                }
+            }
+            let frame = crate::frame::current();
+            if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS || frame >= cache.begun + MirrorCache::FRAMES {
+                let old = std::mem::take(&mut cache.made);
+                cache.begun = frame;
+                if !old.is_empty() {
+                    crate::host::later(move || drop(old));
+                }
+            }
+            let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
+            let Some(kept) = with_own_twin(cache.slot(place + 1), || {
+                make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))
+            }) else {
+                return false;
+            };
+            let twinned = twinned(view);
+            let meta = BufferMeta::from_view(view, (address, len));
+            let src = cache.slot(place);
+            let src_twin = cache.slot(place + 1);
+            let entry = cache
+                .made
+                .entry(key)
+                .insert_entry((place, twinned, stamp, kept, meta, view.clone()))
+                .into_mut();
+            self.commit_cached_buffer(
+                index,
+                key,
+                twinned,
+                entry.4,
+                &entry.3,
+                src,
+                src_twin,
+                note_change,
+                false,
+            );
+            true
+        })
+    }
+
+    fn mirror_inner_locked(
+        &self,
+        index: u32,
+        handle: u64,
+        key: u64,
+        for_draw: bool,
+        note_change: bool,
+        view: Option<View>,
+    ) -> Option<View> {
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -6875,6 +7160,60 @@ fn constant_twinned(
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
+}
+
+/// [`make_twinned`], lending the host resource to `keep` without cloning for
+/// direct constant buffer views (`View::Constant`) so translating threads skip
+/// cross-core COM `AddRef`/`Release` on the shared constant-ring buffer when
+/// the slot already holds it.
+fn make_twinned_keep(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    keep: &mut dyn FnMut(KeepIt<'_>),
+) -> bool {
+    if let &View::Constant(address, size) = view {
+        let Some(host) = host() else { return false };
+        let device = &host.device;
+        return crate::shadow::find_with(address, u64::from(size), |shadow| {
+            let gpu = shadow.gpu(address);
+            if crate::port_cbv::on() {
+                if !constant_twinned(&shadow.buffer, gpu, size, at, twin) {
+                    return false;
+                }
+                keep(KeepIt::Lent(Some(&shadow.buffer)));
+                return true;
+            }
+            if gpu % 256 != 0 {
+                once!(
+                    address = format_args!("{address:#x}"),
+                    "constant buffer not 256-byte aligned on the host"
+                );
+                return false;
+            }
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: constant_bytes(size),
+            };
+            // SAFETY: slots of our heap; the range lies in the host copy.
+            unsafe {
+                device.CreateConstantBufferView(Some(&desc), at);
+                if let Some(twin) = twin {
+                    device.CreateConstantBufferView(Some(&desc), twin);
+                }
+            }
+            keep(KeepIt::Lent(Some(&shadow.buffer)));
+            true
+        })
+        .unwrap_or(false);
+    }
+    match make_twinned(view, at, twin) {
+        Some(kept) => {
+            keep(KeepIt::Owned(kept));
+            true
+        }
+        None => false,
+    }
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
@@ -10398,12 +10737,52 @@ mod template_tests {
 /// again (`make_twinned`, a seventh of the translating threads' time in a
 /// profile with tables kept at the title's slots). Copied from here while
 /// the record still names that view and no copy in its memory changed.
+/// Pre-parsed metadata for a buffer view cached in [`MirrorCache`] so repeat
+/// draws skip re-parsing `view_stride`, `view_kind`, `view_address`,
+/// `view_size`, and `buffer_range` on cache hits.
+#[derive(Clone, Copy)]
+struct BufferMeta {
+    stride: Option<u32>,
+    kind: u32,
+    address: u64,
+    size: u32,
+    stamp_range: (u64, u64),
+}
+
+impl BufferMeta {
+    fn from_view(view: &View, stamp_range: (u64, u64)) -> Self {
+        Self {
+            stride: view_stride(view),
+            kind: view_kind(view),
+            address: view_address(view).unwrap_or(0),
+            size: view_size(view),
+            stamp_range,
+        }
+    }
+}
+
+/// Title range `(address, len)` for [`MirrorCache`] stamp tracking, or `None`
+/// if `view` is not a cacheable buffer view.
+fn mirror_cache_range(view: &View) -> Option<(u64, u64)> {
+    match view {
+        View::Constant(..) => None,
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            (len > 0).then_some((address, len))
+        }
+        View::Placed(..) => None,
+        _ if view.is_buffer() => buffer_range(view),
+        _ => None,
+    }
+}
+
 struct MirrorCache {
     heap: ID3D12DescriptorHeap,
     start: usize,
     step: usize,
-    /// Record → (place, whether a twin was made, the stamp, what it keeps).
-    made: std::collections::HashMap<u64, (u32, bool, (u64, u64, u64), Kept), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Record → (place, whether a twin was made, the stamp, what it keeps, cached buffer metadata, cached View).
+    made: std::collections::HashMap<u64, (u32, bool, (u64, u64, u64), Kept, BufferMeta, View), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The frame it was last begun anew in.
     begun: u64,
     /// [`MIRROR_ROUND`] when it was begun anew.
@@ -10547,25 +10926,13 @@ fn made_view_with(
     let make_staged = |keep: &mut dyn FnMut(KeepIt<'_>)| {
         let at = staged(sampler, 0).unwrap_or(dst);
         let twin = dst_twin.map(|t| staged(sampler, 1).unwrap_or(t));
-        match make_twinned(view, at, twin) {
-            Some(kept) => {
-                keep(KeepIt::Owned(kept));
-                MadeIn::Staged
-            }
-            None => MadeIn::None,
+        if make_twinned_keep(view, at, twin, keep) {
+            MadeIn::Staged
+        } else {
+            MadeIn::None
         }
     };
-    let range = match view {
-        View::Constant(..) => None,
-        View::Placed(_, resource, desc) if resource[0] == 1 => {
-            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            (len > 0).then_some((address, len))
-        }
-        View::Placed(..) => None,
-        _ if view.is_buffer() => buffer_range(view),
-        _ => None,
-    };
+    let range = mirror_cache_range(view);
     let Some((address, len)) = mirror_cache_on().then_some(range).flatten() else {
         return make_staged(keep);
     };
@@ -10595,7 +10962,7 @@ fn made_view_with(
                 crate::host::later(move || drop(old));
             }
         }
-        if let Some((place, twinned, made_at, kept)) = cache.made.get(&key)
+        if let Some((place, twinned, made_at, kept, _, _)) = cache.made.get(&key)
             && *made_at == stamp
         {
             copy(cache.slot(*place), dst);
@@ -10621,12 +10988,13 @@ fn made_view_with(
             return MadeIn::None;
         };
         let twinned = twinned(view);
+        let meta = BufferMeta::from_view(view, (address, len));
         copy(cache.slot(place), dst);
         if twinned && let Some(dst_twin) = dst_twin {
             copy(cache.slot(place + 1), dst_twin);
         }
         // (The cache keeps the reference made; the slot is lent it.)
-        let entry = cache.made.entry(key).insert_entry((place, twinned, stamp, kept)).into_mut();
+        let entry = cache.made.entry(key).insert_entry((place, twinned, stamp, kept, meta, view.clone())).into_mut();
         keep(KeepIt::Lent(entry.3.as_ref()));
         MadeIn::Direct { twinned }
     })

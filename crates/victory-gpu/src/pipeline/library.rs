@@ -675,7 +675,10 @@ pub(crate) fn pipeline(
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    // Every minute instead of every 20 s: serialising a ~1 GB library and
+    // rewriting early/slow lists contends with streaming I/O, and shutdown
+    // always flushes everything (`save(true)`).
+    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -787,11 +790,28 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
+/// Skipped when the file holds `bytes` already.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN: Mutex<Option<HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let hash = *blake3::hash(bytes).as_bytes();
+    {
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let written = written.get_or_insert_default();
+        let before = written
+            .get(path)
+            .copied()
+            .filter(|_| path.exists())
+            .or_else(|| std::fs::read(path).ok().map(|old| *blake3::hash(&old).as_bytes()));
+        if before == Some(hash) {
+            written.insert(path.to_owned(), hash);
+            return Ok(());
+        }
+    }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
@@ -799,6 +819,12 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default()
+            .insert(path.to_owned(), hash);
     }
     res
 }
@@ -1036,5 +1062,23 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn write_atomically_skips_unchanged_and_recovers_if_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("early-pipelines.txt");
+        write_atomically(&target, b"alpha\nbeta").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"alpha\nbeta");
+        // Second identical write is a no-op and preserves content.
+        write_atomically(&target, b"alpha\nbeta").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"alpha\nbeta");
+        // If deleted externally, identical bytes are written again.
+        std::fs::remove_file(&target).unwrap();
+        write_atomically(&target, b"alpha\nbeta").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"alpha\nbeta");
+        // Changed bytes replace the file.
+        write_atomically(&target, b"gamma").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"gamma");
     }
 }

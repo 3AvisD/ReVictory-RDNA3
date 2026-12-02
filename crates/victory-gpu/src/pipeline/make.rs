@@ -430,6 +430,23 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Claims what remains of `frame`'s wait `budget` from `spent`.
+/// A stale frame number (`frame < spent.0`) gets nothing instead of resetting
+/// the newer frame's budget to be spent again.
+fn take_frame_budget(spent: &mut (u64, Duration), frame: u64, budget: Duration, shared: bool) -> Duration {
+    if spent.0 != u64::MAX && frame < spent.0 {
+        return Duration::ZERO;
+    }
+    if spent.0 == u64::MAX || frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1);
+    if shared {
+        spent.1 += left;
+    }
+    left
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
@@ -444,14 +461,7 @@ fn wait(p: &Pending, frame: u64) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
-            spent.1 += left;
-        }
-        left
+        take_frame_budget(&mut spent, frame, budget, shared)
     };
     if left.is_zero() {
         return;
@@ -838,5 +848,20 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn stale_frame_does_not_reset_wait_budget() {
+        let budget = Duration::from_millis(500);
+        let mut spent = (u64::MAX, Duration::ZERO);
+        assert_eq!(take_frame_budget(&mut spent, 10, budget, true), budget);
+        assert_eq!(spent, (10, budget));
+        // An older frame arriving late gets nothing and leaves frame 10 intact.
+        assert_eq!(take_frame_budget(&mut spent, 9, budget, true), Duration::ZERO);
+        assert_eq!(spent, (10, budget));
+        assert_eq!(take_frame_budget(&mut spent, 10, budget, true), Duration::ZERO);
+        // Advancing to frame 11 grants a fresh budget.
+        assert_eq!(take_frame_budget(&mut spent, 11, budget, true), budget);
+        assert_eq!(spent, (11, budget));
     }
 }

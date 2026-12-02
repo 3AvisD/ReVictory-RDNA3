@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -121,6 +121,15 @@ pub(crate) struct Shadow {
     /// title, and what shaders write is not snapshotted, compared, fetched
     /// or put back (as for a copy in place).
     gpu_only: bool,
+    /// True once a full-range initial `Shadow::update` has uploaded title
+    /// bytes for this copy; used with `recomp_mem::is_gpu_only_dedicated` to
+    /// skip post-init refreshes on `cpu_access == 0` buffers.
+    init_synced: AtomicBool,
+    /// Per-`Shadow` generation-stamped cache of `recomp_mem::is_gpu_only_dedicated`
+    /// for single-1-MiB-bucket dedicated buffers: `(bucket_gen << 1) | bit`, or
+    /// `0` if uncached. Avoids `ALLOCS.read()` / `BTreeMap` lookups on every
+    /// `asked_ahead` / `refresh` / `nothing_new` / `update` call.
+    recomp_dedicated_cache: AtomicU64,
     /// R2 early-copy vs active-flight coordination:
     /// - `0`: idle (no active flight or lane submission holds it, and no early
     ///   prep worker is copying into it).
@@ -1998,22 +2007,41 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
-/// this one, the next number to whichever is free: for thousands of small
-/// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+/// this one, using guided chunking: stride 1 for the first `threads * 2`
+/// items (preserving optimal load balance for `longest_first` refreshes) and
+/// adaptive chunks up to 32 for large uniform batches (eliminating atomic
+/// cache-line bouncing on `wide_fills` and large refresh sets).
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    let head = threads * 2;
+    let chunked = n > threads * 4;
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let cur = next.load(Ordering::Relaxed);
+                    if cur >= n {
                         break;
                     }
-                    work(i);
+                    let stride = if !chunked || cur < head {
+                        1
+                    } else {
+                        ((n - cur) / (threads * 4)).clamp(1, 32)
+                    };
+                    let start = next.fetch_add(stride, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    let end = (start + stride).min(n);
+                    for i in start..end {
+                        work(i);
+                    }
                 }
             }) as Job
         })
@@ -3858,9 +3886,33 @@ impl Shadow {
     }
 
     /// Whether a submission asks the kernel about the copy's ranges ahead:
+    /// Whether this dedicated buffer copy is classified as `cpu_access == 0`
+    /// (GPU-only) by surgical recomp (`recomp_mem`) and has already completed
+    /// its initial creation upload (`init_synced`).
+    #[inline(always)]
+    pub(crate) fn is_recomp_gpu_only_synced(&self) -> bool {
+        if self.window || !self.init_synced.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(bgen) = crate::recomp_mem::range_bucket_gen(self.start, self.len) {
+            let cached = self.recomp_dedicated_cache.load(Ordering::Relaxed);
+            if cached != 0 && (cached >> 1) == bgen {
+                return (cached & 1) != 0;
+            }
+            let val = crate::recomp_mem::is_gpu_only_dedicated(self.start, self.len);
+            self.recomp_dedicated_cache
+                .store((bgen << 1) | u64::from(val), Ordering::Relaxed);
+            return val;
+        }
+        crate::recomp_mem::is_gpu_only_dedicated(self.start, self.len)
+    }
+
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if self.gpu_only || self.is_recomp_gpu_only_synced() {
+            return false;
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -3923,7 +3975,17 @@ impl Shadow {
         // Memory only the GPU uses (`crate::watch::gpu_only`): the title has
         // nothing to bring up; only kept alive with the list, as the step
         // would have kept it.
-        if self.gpu_only || crate::watch::gpu_only(address as usize, (address + len) as usize) {
+        let recomp_synced = self.is_recomp_gpu_only_synced();
+        let recomp_subrange = !recomp_synced
+            && crate::recomp_mem::is_gpu_only_range_synced(address, len);
+        if self.gpu_only
+            || recomp_synced
+            || recomp_subrange
+            || crate::watch::gpu_only(address as usize, (address + len) as usize)
+        {
+            if recomp_synced {
+                crate::recomp_mem::note_refresh_skipped();
+            }
             if list.first_use(1 << 62 | Arc::as_ptr(self) as usize) {
                 list.keep(&self.buffer);
             }
@@ -3936,6 +3998,11 @@ impl Shadow {
     /// (`crate::watch::gpu_only`, as it was when the copy was made).
     pub(crate) fn gpu_only(&self) -> bool {
         self.gpu_only
+    }
+
+    /// Whether this copy is a loose window outside any placed buffer object.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
     }
 
     /// The bytes of the host buffer.
@@ -3983,6 +4050,8 @@ impl Shadow {
             place: None,
             place_tells: false,
             gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
+            init_synced: AtomicBool::new(false),
+            recomp_dedicated_cache: AtomicU64::new(0),
             early_state: std::sync::atomic::AtomicI32::new(0),
         }
     }
@@ -3993,7 +4062,11 @@ impl Shadow {
     /// if another early-prep worker is copying it, or if the copy needs no
     /// CPU refresh (`in_place` / `gpu_only`).
     pub(crate) fn try_early_lock(self: &Arc<Self>) -> Option<EarlyLock> {
-        if self.place.is_some() || self.gpu_only || self.writes_pending() {
+        if self.place.is_some()
+            || self.gpu_only
+            || self.is_recomp_gpu_only_synced()
+            || self.writes_pending()
+        {
             return None;
         }
         self.early_state
@@ -4078,7 +4151,17 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize);
+        match crate::recomp_mem::filter_gpu_write(address, len, !self.window, self.start, self.len) {
+            crate::recomp_mem::WriteFilter::SkipAll => {}
+            crate::recomp_mem::WriteFilter::KeepWhole => {
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
+            crate::recomp_mem::WriteFilter::KeepSubranges(subs) => {
+                for (a, b) in subs {
+                    list.defer_gpu_write(self, a, b - a);
+                }
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -4787,6 +4870,13 @@ impl Shadow {
         if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
             return 0;
         }
+        if self.is_recomp_gpu_only_synced() {
+            crate::recomp_mem::note_refresh_skipped();
+            return 0;
+        }
+        if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
+            return 0;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -4794,6 +4884,10 @@ impl Shadow {
         }
         let began = std::time::Instant::now();
         let copied = self.update_in(from, to);
+        if !self.window && !self.init_synced.load(Ordering::Relaxed) && from <= start && to >= end {
+            self.init_synced.store(true, Ordering::Release);
+        }
+        crate::recomp_mem::mark_gpu_only_synced(from as u64, to as u64);
         if copied > 0 {
             self.count_copy(copied, began.elapsed());
         }
@@ -4862,6 +4956,13 @@ impl Shadow {
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
+            return true;
+        }
+        if self.is_recomp_gpu_only_synced() {
+            crate::recomp_mem::note_refresh_skipped();
+            return true;
+        }
+        if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -5176,8 +5277,8 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        const LONG: usize = 512 << 10;
+        const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {

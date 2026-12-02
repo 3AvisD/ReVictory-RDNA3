@@ -505,7 +505,7 @@ impl HostList {
             deferred.placed.copied(dst, src, len);
         }
         deferred.title_written();
-        self.changed_something();
+        self.changed_buffers();
         true
     }
 

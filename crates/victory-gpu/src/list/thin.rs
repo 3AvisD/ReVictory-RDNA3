@@ -643,6 +643,7 @@ fn start() {
                                 if waited.timed_out() {
                                     drop(ready);
                                     crate::shadow::let_go_held();
+                                    crate::host::flush_retired_local();
                                     ready = held(&READY);
                                 }
                             }
@@ -653,6 +654,7 @@ fn start() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                crate::host::flush_retired_local();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {

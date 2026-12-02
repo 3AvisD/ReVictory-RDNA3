@@ -2396,6 +2396,42 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// Whether lists' scratch memory lies in the card's own memory, mapped by the
+/// CPU (`D3D12_HEAP_TYPE_GPU_UPLOAD`, with a resizable BAR), instead of upload
+/// memory in the PC's (`VICTORY_SCRATCH_VRAM=1`; off by default, and where
+/// the system offers no such memory).
+///
+/// The card reads scratch while it runs the list: the batched argument
+/// clamps' tables of jobs ([`crate::indirect::batch`]), rectangles' corners,
+/// constants. From upload memory each read crosses the bus, and a clamp
+/// waits for its table's count, then its jobs, between two full waits, 187
+/// times a frame. Replayed with only the "list scratch" buffers in the
+/// card's memory (`victory replay --buffers vram --only-buffers name=list
+/// scratch`), a frame on an RX 7900 XTX took 30.96 and 30.80 ms against
+/// 32.16 and 31.76 in turns (2026-12-02). The CPU only writes scratch
+/// (`write_volatile`, never read back), as mapped card memory wants: a read
+/// of it crosses the bus a few bytes at a time.
+fn scratch_vram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SCRATCH_VRAM").is_some_and(|v| v == "1");
+        tracing::info!(on, "lists' scratch in the card's memory the CPU maps (VICTORY_SCRATCH_VRAM=1)");
+        on
+    })
+}
+
+/// A buffer for scratch of `size` bytes: in the card's memory with
+/// [`scratch_vram`] where the system offers it, else upload memory.
+#[track_caller]
+fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if scratch_vram()
+        && let Some(made) = host.mapped_card_buffer(size, false)
+    {
+        return Some(made);
+    }
+    host.upload_buffer(size)
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2406,7 +2442,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -8552,7 +8588,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));

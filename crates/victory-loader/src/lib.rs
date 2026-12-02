@@ -42,6 +42,7 @@ pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
 pub mod title_quality;
+pub mod title_watchdog;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]

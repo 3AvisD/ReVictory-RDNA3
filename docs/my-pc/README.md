@@ -210,6 +210,20 @@ What the runs say:
   on the overlay photos), with the thread at 26 ms of a 41 ms frame. Run 8's
   89 % came from a short, lighter stretch. The steadiest run: 22 to 27.7 fps.
 
+### After run 9 (2026-12-02)
+
+| Run | What | Result |
+|---|---|---|
+| 10 | xmem's draw distance in settings.xml (`lodScale` 0.35, `smallCullThreshold` 2.5, `vehicleLodBias` 0.5), `VICTORY_CARD_AWAKE=0`, FSR Balanced | 23.4 / **26.9** / 32.6 fps; 7,420 draws a frame instead of about 9,300; card 96 % |
+| 11-12 | `VICTORY_SCRATCH_VRAM` off / on, standing at the spawn | 31.55 -> 30.8 ms a frame at the same 5,300-5,450 draws (-0.75 ms); **left off**: a Windows bugcheck 0x1A (0x404, a mapping deleted at the game's exit) came at the end of a later run with it on |
+| 13-14, A/B | `VICTORY_CLAMP_COVERED_WAITS` | in one run, 27 pairs of 5-second phases: -0.26 ms (+-0.19); off |
+
+A replay of one recorded frame (`victory replay`, the frame recorded with
+`VICTORY_PORT_CONSTANTS=0` so that it replays) put the card's 34 ms at: the title's
+compute 10.9, mesh draws 5.4, draws 3.6, indirect dispatches 3.0, barriers 1.8; ours
+about 4 (argument clamps 2.7 when left out, compare passes 1.1). Its gains for the two
+switches above (1.0-1.2 and 1.2-2.1 ms) were three to five times what the game showed.
+
 ## Charts
 
 Real frames per second, median of each run's 5-second samples:

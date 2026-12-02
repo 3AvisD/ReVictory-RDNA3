@@ -155,15 +155,27 @@ pub(super) fn thread_counts(idx: usize) -> (usize, usize) {
     threads_for(idx, logical_cpus())
 }
 
+/// What this fork starts the launcher with when nothing is saved yet: the
+/// settings measured best on a Radeon RX 7000 card (RX 7900 XTX, Ryzen 7
+/// 9800X3D, 32 GB; docs/my-pc/README.md). The card's work is what limits a
+/// frame there, so the render size comes down and frame generation shows
+/// twice the frames; the card is not kept awake (it is 86-99 % busy, and the
+/// loop only takes its share), and the title's sun and lamp shadow maps are
+/// one step smaller.
+pub(super) const RX7000_EXTRA: &str =
+    "VICTORY_CARD_AWAKE=0;VICTORY_TITLE_QUALITY=directionalShadowQuality=1,localShadowQuality=0";
+
 impl Default for Choices {
     fn default() -> Self {
         Choices {
             exe: String::new(),
-            fsr: 0,
-            fsr4: true,
-            framegen: false,
+            // FSR Balanced (1270p to 4K), FSR 3.1: RDNA 3 has no FSR 4 of
+            // its own (AMD's runs, at more of the card's time).
+            fsr: 2,
+            fsr4: false,
+            framegen: true,
             framegen_3: false,
-            cap: CAPS[0].0.into(),
+            cap: CAPS[2].0.into(),
             series_s: false,
             borderless: false,
             ray_tracing: false,
@@ -173,10 +185,10 @@ impl Default for Choices {
             gpu_opt: false,
             inplace: 0,
             threads: 0,
-            log: true,
+            log: false,
             skip_intro: false,
             prepare: false,
-            extra: String::new(),
+            extra: RX7000_EXTRA.into(),
         }
     }
 }
@@ -206,7 +218,10 @@ impl Choices {
         let mut c = Choices::default();
         let on = |key: &str, unset: bool| own.get(key).map_or(unset, |v| v == "1");
         c.exe = own.get("exe").cloned().unwrap_or_default();
-        c.extra = own.get("extra").cloned().unwrap_or_default();
+        // (Unset: this fork's; saved, even empty: the user's.)
+        if let Some(extra) = own.get("extra") {
+            c.extra = extra.clone();
+        }
         c.framegen_3 = on("framegen_3", c.framegen_3);
         c.series_s = on("series_s", c.series_s);
         c.borderless = on("borderless", c.borderless);
@@ -413,7 +428,19 @@ mod tests {
 
     #[test]
     fn what_a_run_gets() {
-        let c = Choices { fsr: 1, framegen: true, ..Choices::default() };
+        // This fork's defaults: FSR 3.1 Balanced with frame generation, 60
+        // fps, the RX 7000 overrides on top.
+        let d = Choices::default().settings(false);
+        assert_eq!(d["VICTORY_FSR_4K"], "balanced");
+        assert_eq!(d["VICTORY_FSR_VERSION"], "3");
+        assert_eq!(d["VICTORY_FSR_FRAMEGEN"], "1");
+        assert_eq!(d["VICTORY_FRAME_INTERVAL_MS"], "16.667");
+        assert_eq!(d["VICTORY_CARD_AWAKE"], "0");
+        assert_eq!(d["VICTORY_TITLE_QUALITY"], "directionalShadowQuality=1,localShadowQuality=0");
+        // A saved empty field stays empty; an unsaved one is the fork's.
+        assert_eq!(Choices::read("extra=\n", "").extra, "");
+        assert_eq!(Choices::read("log=0\n", "").extra, RX7000_EXTRA);
+        let c = Choices { fsr: 1, fsr4: true, framegen: true, extra: String::new(), ..Choices::default() };
         let s = c.settings(false);
         assert_eq!(s["VICTORY_FSR_4K"], "quality");
         assert_eq!(s["VICTORY_FSR_VERSION"], "4");
@@ -460,7 +487,7 @@ mod tests {
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
         assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));
         // Frame generation needs the upscaler.
-        let s = Choices { framegen: true, ..Choices::default() }.settings(true);
+        let s = Choices { fsr: 0, framegen: true, ..Choices::default() }.settings(true);
         assert_eq!((s["VICTORY_FSR_4K"].as_str(), s["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));
         assert_eq!(s[DRED], "faults");
         let safe = Choices { fast: false, stream: false, soft: false, ..Choices::default() }.settings(false);

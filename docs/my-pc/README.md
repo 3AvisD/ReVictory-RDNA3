@@ -218,6 +218,8 @@ What the runs say:
 | 11-12 | `VICTORY_SCRATCH_VRAM` off / on, standing at the spawn | 31.55 -> 30.8 ms a frame at the same 5,300-5,450 draws (-0.75 ms); **left off**: a Windows bugcheck 0x1A (0x404, a mapping deleted at the game's exit) came at the end of a later run with it on |
 | 13-14, A/B | `VICTORY_CLAMP_COVERED_WAITS` | in one run, 27 pairs of 5-second phases: -0.26 ms (+-0.19); off |
 
+| 15-17 | FSR 3 (3.1.5) / FSR 4 Lite beta / AMD's FSR 4 (4.1.2), Balanced with frame generation, standing at the spawn | at 5,200-5,650 draws: medians **31.7 / 31.3 / 28.3 fps** (about 31.5 / 31.9 / 35.3 ms); card 96 / 97 / 99 %; the submitting thread 26.2 / 25.8 / 25.5 ms. AMD's FSR 4 costs the card about 3.8 ms a frame on RDNA 3; the Lite beta about what FSR 3 does |
+
 A replay of one recorded frame (`victory replay`, the frame recorded with
 `VICTORY_PORT_CONSTANTS=0` so that it replays) put the card's 34 ms at: the title's
 compute 10.9, mesh draws 5.4, draws 3.6, indirect dispatches 3.0, barriers 1.8; ours

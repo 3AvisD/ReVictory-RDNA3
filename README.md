@@ -93,6 +93,29 @@ file, or the game runs out of memory and stutters or crashes.
 
 Double-click **`victory.exe`** and press **Play**. That's it. Next time, just this step.
 
+## FSR 3, FSR 4 Lite or FSR 4?
+
+Measured on the RX 7900 XTX, standing at the same spot (about 5,400 draws a frame), FSR
+Balanced with frame generation:
+
+| Upscaler | Frames rendered | Frame time | Graphics card busy |
+|---|---|---|---|
+| **FSR 3** (3.1, the default) | **31.7 fps** | 31.5 ms | 96 % |
+| **FSR 4 Lite** (a third-party beta, not included) | **31.3 fps** | 31.9 ms | 97 % |
+| **FSR 4** (AMD's own) | 28.3 fps | 35.3 ms | 99 % |
+
+- **FSR 4 costs about 11 % of your frames** on RX 7000: these cards have no FP8 units,
+  which AMD's FSR 4 is built around. It looks better than FSR 3, but it is slower.
+- **FSR 4 Lite** looks like FSR 4 and costs about what FSR 3 does. It is a beta by
+  someone else ([fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides),
+  file `fsr4.1.2-lossy-beta1`), unsigned, and its picture is not exactly AMD's (thin
+  lines can look dimmer while the camera turns, fast cars can leave ghosts). To use it:
+  make a folder named **`fidelityfx`** in your game folder, copy into it the files of
+  `%LOCALAPPDATA%\revictory\fidelityfx-2.4.0`, replace `amd_fidelityfx_upscaler_dx12.dll`
+  with the beta's files, and choose **FSR version: FSR 4** in the launcher. Delete the
+  folder to go back.
+- **FSR 3** is the default because it is fast and needs nothing extra.
+
 ## In the game
 
 | Key | Does |

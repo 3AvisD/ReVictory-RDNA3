@@ -1168,6 +1168,75 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows::core::Interface;
+
+    // Hash the root-signature inputs BEFORE calling D3D12SerializeVersionedRootSignature
+    // so identical root layouts across thousands of pipelines skip D3D12 runtime
+    // serialization and COM creation completely.
+    let mut desc_hash = blake3::Hasher::new();
+    desc_hash.update(&(device.as_raw() as usize).to_le_bytes());
+    desc_hash.update(&[u8::from(compute)]);
+    desc_hash.update(&(params.len() as u32).to_le_bytes());
+    for p in params {
+        desc_hash.update(&p.ParameterType.0.to_le_bytes());
+        desc_hash.update(&p.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: inspecting the active union variant by `ParameterType`.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    desc_hash.update(&c.ShaderRegister.to_le_bytes());
+                    desc_hash.update(&c.RegisterSpace.to_le_bytes());
+                    desc_hash.update(&c.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV
+                | D3D12_ROOT_PARAMETER_TYPE_SRV
+                | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    let d = p.Anonymous.Descriptor;
+                    desc_hash.update(&d.ShaderRegister.to_le_bytes());
+                    desc_hash.update(&d.RegisterSpace.to_le_bytes());
+                    desc_hash.update(&d.Flags.0.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    desc_hash.update(&t.NumDescriptorRanges.to_le_bytes());
+                    if !t.pDescriptorRanges.is_null() {
+                        let rs = std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize);
+                        for r in rs {
+                            desc_hash.update(&r.RangeType.0.to_le_bytes());
+                            desc_hash.update(&r.NumDescriptors.to_le_bytes());
+                            desc_hash.update(&r.BaseShaderRegister.to_le_bytes());
+                            desc_hash.update(&r.RegisterSpace.to_le_bytes());
+                            desc_hash.update(&r.Flags.0.to_le_bytes());
+                            desc_hash.update(&r.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    desc_hash.update(&(samplers.len() as u32).to_le_bytes());
+    for s in samplers {
+        // SAFETY: `D3D12_STATIC_SAMPLER_DESC` is a plain C POD struct.
+        let raw = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(s).cast::<u8>(),
+                size_of::<D3D12_STATIC_SAMPLER_DESC>(),
+            )
+        };
+        desc_hash.update(raw);
+    }
+    let desc_key = *desc_hash.finalize().as_bytes();
+
+    static SERIALIZED_CACHE: OnceLock<Mutex<HashMap<[u8; 32], (ID3D12RootSignature, Vec<u8>)>>> = OnceLock::new();
+    let ser_cache = SERIALIZED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = ser_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&desc_key).cloned() {
+        return Ok(hit);
+    }
+
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1203,18 +1272,20 @@ fn root_signature(
         // Deduplicate ID3D12RootSignature by (device, serialized blob) so PSOs
         // sharing an identical root layout share the same COM pointer and do
         // not wipe `State::host_args` or re-emit `SetGraphicsRootSignature`.
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        use windows::core::Interface;
         static ROOT_CACHE: OnceLock<Mutex<HashMap<(usize, Vec<u8>), ID3D12RootSignature>>> = OnceLock::new();
         let cache = ROOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (device.as_raw() as usize, owned.clone());
-        if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
-            return Ok((existing, owned));
-        }
-        let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let sig = map.entry(key).or_insert_with(|| created.clone()).clone();
+        let sig = if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            existing
+        } else {
+            let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(key).or_insert_with(|| created.clone()).clone()
+        };
+        ser_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(desc_key, (sig.clone(), owned.clone()));
         Ok((sig, owned))
     }
 }

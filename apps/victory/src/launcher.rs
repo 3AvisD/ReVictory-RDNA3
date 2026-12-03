@@ -422,6 +422,14 @@ fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u
     if !toml_names_streamline(here) {
         put("VICTORY_STREAMLINE_DIR", streamline(home)?.to_string_lossy().into_owned());
     }
+    // Headless shader translation and pipeline warming never present frames or
+    // run DLSS; disabling Streamline/NGX init avoids 3+ seconds of wasted DLL
+    // loading per worker and prevents Streamline internal samplers from
+    // perturbing NVIDIA's static sampler ordering.
+    if job != Job::Play {
+        put("VICTORY_DLSS", "0".to_owned());
+        put("VICTORY_DLSS_FRAMEGEN", "0".to_owned());
+    }
     if c.log && job == Job::Play {
         put("VICTORY_LOG_FILE", home.join("logs").join(format!("play-{stamp}.log")).to_string_lossy().into_owned());
     }
@@ -792,6 +800,17 @@ fn kept() -> Choices {
     let active_gpu = selected_gpu(&saved_adapter);
     let vendor = active_gpu.as_ref().map(|g| g.vendor);
     let mut c = Choices::read_for(&own, &read("overlay.txt"), vendor);
+    // If the saved adapter is no longer installed (e.g. a second GPU was
+    // removed), clear `c.adapter` so we never pass a stale VICTORY_D3D12_ADAPTER
+    // that fails D3D12CreateDevice, and sync vendor-specific flags cleanly.
+    if !c.adapter.trim().is_empty()
+        && !detected_gpus().iter().any(|g| g.name.eq_ignore_ascii_case(c.adapter.trim()))
+    {
+        c.adapter.clear();
+        if let Some(gpu) = active_gpu {
+            c.apply_vendor_defaults(gpu.vendor);
+        }
+    }
     let beside = here().join(TITLE);
     if beside.is_file() {
         c.exe = beside.to_string_lossy().into_owned();

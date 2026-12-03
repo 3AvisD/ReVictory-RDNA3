@@ -32,7 +32,7 @@ const FORMAT: u32 = 2;
 const PACK_FILE: &str = "shaders-pack.bin";
 
 use victory_pipeline::{Cache, CacheKey, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, PixelMask, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -551,7 +551,21 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    host_shader_as(container, None)
+}
+
+pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<HostShader, String> {
+    host_shader_as(container, Some(mask))
+}
+
+fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        let run = || victory_shader::emit::translate(c);
+        match mask {
+            Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
+            None => run(),
+        }.map_err(|e| e.to_string())
+    };
     // A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,…`): the programs named
     // read zeros from every level they load (the title's culling programs:
     // nothing in front of anything in their depth pyramid). Translated
@@ -564,9 +578,25 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
     }
     match CACHE.get() {
-        Some(cache) => cached_with_pack(cache, PACK.get(), &build(), SOURCE, container, translate, refresh_in_runs()),
+        Some(cache) => cached_with_pack(cache, PACK.get(), &mask_key(build(), mask), SOURCE, container, translate, refresh_in_runs()),
         None => translate(container),
     }
+}
+
+/// The cache's key for a translation in the masked form `mask` (`host_shader_masked`): `key`
+/// itself for the plain form (every entry made before stays good), else one of its own for each
+/// row the position is read from, so that the masked and the plain translation of a program
+/// never share an entry. (`VICTORY_SAMPLE_MASK` is not in [`build`]: it says which draws ask for
+/// the masked form, and no translation changes with it.)
+fn mask_key(key: [u8; 32], mask: Option<PixelMask>) -> [u8; 32] {
+    let Some(mask) = mask else {
+        return key;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"pixel program under the console's sample mask");
+    hash.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -1120,4 +1150,27 @@ mod tests {
         );
         assert_eq!(runs.load(Ordering::Relaxed), 3);
     }
+    /// The masked form of a pixel program (`host_shader_masked`) has keys of its own, one for
+    /// each row its position is read from, under every build and form; the plain one keeps its
+    /// key.
+    #[test]
+    fn the_masked_form_never_shares_a_key_with_the_plain_one() {
+        let rows = [None, Some(0), Some(1), Some(2)];
+        let mut seen = Vec::new();
+        for build in [[7u8; 32], [8u8; 32]] {
+            for settings in [0u8, 1u8] {
+                let mut plain = build;
+                plain[0] = settings;
+                assert_eq!(mask_key(plain, None), plain);
+                seen.push(plain);
+                for position_row in rows {
+                    seen.push(mask_key(plain, Some(PixelMask { position_row })));
+                }
+            }
+        }
+        for (i, k) in seen.iter().enumerate() {
+            assert!(seen[..i].iter().all(|other| other != k), "key {i} is another's");
+        }
+    }
+
 }

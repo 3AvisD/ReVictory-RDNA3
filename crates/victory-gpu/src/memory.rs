@@ -277,6 +277,8 @@ struct Stats {
     /// those of the builder's that a packed structure landed on after all.
     views: [u64; 3],
     adopted: u64,
+    /// Packed structures that gave way to another at their address.
+    replaced: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -712,6 +714,32 @@ impl Memory {
         self.stats.gone += 1;
     }
 
+    /// The packed structure at `address` gave way to another one at the same
+    /// address ([`Memory::land`]): as [`Memory::gone`], but its pages stay
+    /// where they are, and the new structure takes them as they are.
+    ///
+    /// Given back and placed again, they would go to other places in the
+    /// arenas (the free list hands them out last-in first), while the
+    /// submission that lands the new structure has asked the write watch
+    /// already: the card's directory would still name the old places when
+    /// the builder unpacks the new structure there, and its packed bytes
+    /// would go up to the new places, where nothing unpacks them again. Rays
+    /// then walk packed bytes as nodes until their iteration limit: frames
+    /// of seconds, for as long as such a structure stays in the scene (seen
+    /// when streaming in fast, where new structures often reuse the
+    /// addresses of ones streamed out). (As Darner has it, `replaced` in its
+    /// darner-gpu/src/memory.rs.)
+    fn replaced(&mut self, address: u64) {
+        let Some(packed) = self.packed.remove(&address) else { return };
+        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.owners = held.owners.saturating_sub(1);
+            }
+        }
+        self.stats.gone += 1;
+        self.stats.replaced += 1;
+    }
+
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
         let mut header = [0u8; 8];
@@ -884,7 +912,7 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                self.replaced(address);
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -1127,7 +1155,7 @@ impl Memory {
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} pools), {} view slots in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went ({} pages given back, {} free), \
+             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went ({} of them for another at their address, {} pages given back, {} free), \
              and pages for constants {}, views written {}, others {} (for programs that read {}, for views the builder writes {}, for views it reads {}; {} of the builder's taken over by a packed structure), upload memory {}, faults in all {}; \
              copies by address {} MB in the card's memory, {} MB in the PC's (VICTORY_MEMORY_CARD_SHARE)",
             self.pages.len(),
@@ -1148,6 +1176,7 @@ impl Memory {
             self.windows,
             s.packed_bytes >> 10,
             s.gone,
+            s.replaced,
             s.given,
             self.free.len(),
             s.came[0],

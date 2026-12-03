@@ -318,9 +318,8 @@ pub(crate) fn trim_idle() {
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
-fn pools() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+const fn pools() -> bool {
+    true
 }
 
 /// A host list open for recording: one that has run, as a title's list is

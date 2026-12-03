@@ -202,8 +202,8 @@ static WAITING: Bits = Bits::new();
 /// making the answers of the guards and the stamps into one ([`merge`], an
 /// ordered map of both, made and taken apart each time) took 4.8 ms more.
 /// Only "no" is answered without the lock: "yes" goes on as before.
-fn bits_first() -> bool {
-    crate::toggled!("VICTORY_SOFT_BITS")
+const fn bits_first() -> bool {
+    true
 }
 
 /// Ranges of more pages than this are not looked at by the bits (the whole

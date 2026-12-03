@@ -51,9 +51,8 @@ const WHOLE: u16 = u16::MAX;
 /// around each: 29 MB a frame written so were most of 114 MB copied, and as
 /// much sent up and hashed again on the card (session play-1125-0203, run
 /// cpu-2). What is checked is as before, a page.
-fn parts_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
+const fn parts_on() -> bool {
+    true
 }
 
 impl Shard {
@@ -1049,10 +1048,11 @@ fn ahead_gap() -> usize {
     if let Some(near) = NEAR_IN_TEST.get() {
         return if near { NEAR_GAP } else { WIDE_GAP };
     }
-    if crate::toggled!("VICTORY_ASK_NEAR") { NEAR_GAP } else { WIDE_GAP }
+    NEAR_GAP
 }
 
 const NEAR_GAP: usize = (512 << 10) / PAGE;
+#[cfg(test)]
 const WIDE_GAP: usize = (8 << 20) / PAGE;
 
 #[cfg(test)]
@@ -3277,8 +3277,7 @@ fn publish_range(first: usize, last: usize) {
 /// a question to Windows for each of its holes, under the guards' lock, and
 /// 111 ms a frame of all threads' time went into waiting for that lock.
 fn known_holes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
+    light()
 }
 
 /// Whether `block` lies in a placeholder: a reservation in which pages come
@@ -3564,8 +3563,8 @@ impl Iterator for BitsOf {
 /// was next taken, though the title writes through one of them: 586 faults a
 /// frame opened 880 blocks (run faults-1). A write through one left as it was
 /// faults, and opens it.
-fn open_one_view() -> bool {
-    crate::toggled!("VICTORY_OPEN_ONE_VIEW")
+const fn open_one_view() -> bool {
+    true
 }
 
 /// How long a block the title has just opened by a write is left open by
@@ -4400,9 +4399,8 @@ pub(crate) const MANY_VIEWS: usize = 64;
 
 /// Whether all the views of a guarded page are guarded together
 /// (`VICTORY_VIEW_GUARD`).
-fn view_guard() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_GUARD").is_none_or(|v| v != "0"))
+const fn view_guard() -> bool {
+    true
 }
 
 /// Diagnostics: blocks guarded together with their other views, blocks
@@ -4740,7 +4738,7 @@ pub(crate) fn soft_guard_quick() -> bool {
     if SOFT_QUICK_OFF_IN_TEST.get() {
         return false;
     }
-    crate::toggled!("VICTORY_SOFT_GUARD_QUICK")
+    true
 }
 
 /// Since the last frame line: [`guard_soft_aliases`] calls the quick way,
@@ -4769,7 +4767,7 @@ pub(crate) fn soft_guard_free() -> bool {
     if SOFT_FREE_OFF_IN_TEST.get() {
         return false;
     }
-    crate::toggled!("VICTORY_SOFT_GUARD_FREE")
+    true
 }
 
 /// Whether the table pages found guarded at every other view are remembered
@@ -4789,7 +4787,7 @@ pub(crate) fn soft_quiet() -> bool {
     if SOFT_QUIET_OFF_IN_TEST.get() {
         return false;
     }
-    crate::toggled!("VICTORY_SOFT_QUIET")
+    true
 }
 
 /// Since the last frame line: table pages skipped as quiet, pages noted

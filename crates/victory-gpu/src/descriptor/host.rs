@@ -297,13 +297,8 @@ pub(crate) struct HostHeap {
 /// ([`spans_quick`]), writes that took its lock.
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-fn spans_quick() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
+const fn spans_quick() -> bool {
+    true
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -402,29 +397,12 @@ struct Flip {
 /// made: all three losses whose report had the address book (n08, n11, n15)
 /// were page faults in a texture made and shown in the last tenth of a
 /// second.
-pub(crate) fn show_after() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
+pub(crate) const fn show_after() -> bool {
+    true
 }
 
-/// Whether a title slot that would show a texture made while submissions
-/// begun before it may still run shows it only once those have finished
-/// (`VICTORY_SHOW_NEW_LATER`, on; 0: at once, as before; A/B-able).
-///
-/// [`show_after`] left out slots made "at once" from a draw's table, the
-/// texture pass's paths that are no upload of theirs, and the heap's own
-/// look at buffer views: the device losses of steps-ab2, start-3 and the
-/// user's play-1125-2107 (no ray tracing) were all page faults at the first
-/// byte of a texture in a block made that millisecond, its slot changed "at
-/// once" while lists sent before read that slot by index (its neighbours,
-/// shown after their upload, did not fault).
-pub(crate) fn show_new_later() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SHOW_NEW_LATER") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_none_or(|v| v != "0"))
+pub(crate) const fn show_new_later() -> bool {
+    true
 }
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record.
@@ -584,8 +562,8 @@ static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 8] = [const { std
 /// texture, gray road patches seen, a class of trees gone for one frame) can
 /// leave every tree that reads it out of that frame where their test asks
 /// for more than one half. Opaque, they are gray for that frame instead.
-fn standin_opaque() -> bool {
-    crate::toggled!("VICTORY_STANDIN_OPAQUE")
+const fn standin_opaque() -> bool {
+    true
 }
 
 /// A 1x1 gray texture of shape `stand`, in the place of one that is not there
@@ -692,8 +670,8 @@ fn make_neutral(stand: Stand, opaque: bool) -> Option<ID3D12Resource> {
 /// nevertheless. On the console a slot shows what it is written with from
 /// the next draw on. (Only of memory the runtime's table of streamed pages
 /// shows, `VICTORY_SOFT_PAGES`: its changes are all told.)
-fn show_known() -> bool {
-    crate::toggled!("VICTORY_SHOW_KNOWN")
+const fn show_known() -> bool {
+    true
 }
 
 /// Since the start, slots written with a placed texture's view that are not
@@ -710,8 +688,8 @@ pub(crate) static SHOWN_KNOWN: [std::sync::atomic::AtomicU64; 4] = [const { std:
 /// zeros, for the others, as before). A cube or 3D texture not there yet
 /// read as black; and an integer view of the gray float texture is a
 /// mismatch whose reads the host leaves undefined.
-fn neutral_kinds() -> bool {
-    crate::toggled!("VICTORY_NEUTRAL_KINDS")
+const fn neutral_kinds() -> bool {
+    true
 }
 
 /// Whether a texture slot that would show nothing while its texture waits
@@ -730,8 +708,8 @@ fn neutral_kinds() -> bool {
 /// not looked at yet showed nothing at a time, and 3,378 made slots were
 /// made null as their memory was found away: sampled, black with alpha 0.
 /// Which views keep the null one, and why: [`waits_gray`].
-pub(crate) fn wait_standin() -> bool {
-    crate::toggled!("VICTORY_WAIT_STANDIN")
+pub(crate) const fn wait_standin() -> bool {
+    true
 }
 
 /// Whether a slot of `view` that would show nothing shows the gray stand-in
@@ -947,8 +925,8 @@ fn flap_note(heap: usize, index: u32, view: &View, why: Unshown) {
 /// waited is one way an object blinks; the stand-in has no host copy to
 /// hold either (integer and multisampled views still get a null one).
 /// With `VICTORY_AB` naming it, on and off while the title runs.
-fn shown_standin() -> bool {
-    crate::toggled!("VICTORY_SHOWN_STANDIN")
+const fn shown_standin() -> bool {
+    true
 }
 
 /// Whether DXGI `format` (the host's numbering) is read as integers.
@@ -1008,8 +986,8 @@ static FRESH_ASKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// frame's: in a recording 23,703 slots were written about 40 % into a frame
 /// and shown 26 ms later in the mean, one frame gray. Trees whose blossoms
 /// became pale cards, road decals that became gray patches.
-pub(crate) fn textures_at_once() -> bool {
-    crate::toggled!("VICTORY_TEXTURES_AT_ONCE")
+pub(crate) const fn textures_at_once() -> bool {
+    true
 }
 
 /// Whether a round of the heaps' records that just ended asks for a pass: how
@@ -1445,13 +1423,13 @@ fn keeps_shown(kin: Kin) -> bool {
 /// it. So each slot so kept is watched ([`SafeKeep`]): once its copy holds
 /// other bytes than when it was kept, or the card has no copy of it any
 /// more, it shows the stand-in until the new one is made.
-fn keep_moved() -> bool {
-    crate::toggled!("VICTORY_KEEP_MOVED")
+const fn keep_moved() -> bool {
+    true
 }
 
 /// See [`HostHeap::keep_safely`].
-fn keep_moved_held() -> bool {
-    crate::toggled!("VICTORY_KEEP_MOVED_HELD")
+const fn keep_moved_held() -> bool {
+    true
 }
 
 /// Whether a slot that shows a texture, and is written with another view of
@@ -3231,9 +3209,6 @@ const LANES: usize = 33;
 /// profile while moving, a tenth of the threads' time was the lock of a
 /// kept resource's slot (`keep`).
 fn lane() -> usize {
-    if !crate::toggled!("VICTORY_DYNAMIC_LANES") {
-        return 0;
-    }
     crate::list::thin::lane().min(LANES - 1)
 }
 
@@ -6729,9 +6704,8 @@ fn write_view_address(data: usize, index: u32, view: Option<&View>) {
 
 /// Whether the sizes of buffer views in dynamic slots are entered in the
 /// table ([`HostHeap::size_is`]; `VICTORY_TABLE_SIZES=0`: not, as before).
-fn table_sizes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SIZES").is_none_or(|v| v != "0"))
+const fn table_sizes() -> bool {
+    true
 }
 
 /// [`view_size`] of a view just made, 0 if what was made shows no resource
@@ -8051,9 +8025,8 @@ pub(crate) fn pop_causes() -> [u64; 4] {
 
 /// Whether a slot already made from its record is told so without the lock
 /// (`VICTORY_QUICK_MIRROR=0`: with it, as before).
-fn quick_mirror() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
+const fn quick_mirror() -> bool {
+    true
 }
 
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
@@ -10359,13 +10332,13 @@ pub(crate) type Held = std::collections::HashMap<usize, ID3D12Resource, std::has
 /// on the thread that lands flights it was a fifth of that thread's time.
 /// Without it a slot given back shows what its list held, freed later, to a
 /// shader that picks a slot by a wrong index (session n02).
-pub(crate) fn null_released() -> bool {
-    crate::toggled!("VICTORY_NULL_RELEASED")
+pub(crate) const fn null_released() -> bool {
+    true
 }
 
 /// Whether lists hold what their tables show ([`Held`]).
-pub(crate) fn list_holds() -> bool {
-    crate::toggled!("VICTORY_LIST_HOLDS")
+pub(crate) const fn list_holds() -> bool {
+    true
 }
 
 /// `resource` held by `held`, a reference taken the first time.
@@ -10877,8 +10850,8 @@ struct Parked {
 /// are made anew.
 const PARKED_MOST: usize = 512;
 
-fn owned_on() -> bool {
-    crate::toggled!("VICTORY_LIST_VIEWS_OWNED")
+const fn owned_on() -> bool {
+    true
 }
 
 /// The views of `recording` for this thread, `held` (another recording's,
@@ -10992,8 +10965,8 @@ pub(crate) fn views_full() -> u64 {
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
 /// for every table).
-pub(crate) fn list_views() -> bool {
-    crate::toggled!("VICTORY_LIST_VIEWS")
+pub(crate) const fn list_views() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -11231,8 +11204,8 @@ thread_local! {
     static MIRROR_CACHE: std::cell::RefCell<Option<MirrorCache>> = const { std::cell::RefCell::new(None) };
 }
 
-fn mirror_cache_on() -> bool {
-    crate::toggled!("VICTORY_MIRROR_CACHE")
+const fn mirror_cache_on() -> bool {
+    true
 }
 
 /// What a slot made by [`made_view`] is to keep: the host resource it views,
@@ -11250,8 +11223,8 @@ enum KeepIt<'a> {
 /// buffer nearly always, and taking and letting go of a reference to it from
 /// every translating thread was one count all of them shared (3 % of their
 /// time in a profile while driving).
-fn keep_lent() -> bool {
-    crate::toggled!("VICTORY_KEEP_LENT")
+const fn keep_lent() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

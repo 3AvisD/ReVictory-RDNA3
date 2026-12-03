@@ -1296,10 +1296,7 @@ struct Hosted {
 /// bytes.
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    !crate::tiles::wanted()
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1806,8 +1803,8 @@ fn held_counted<'a, T>(table: &'a std::sync::Mutex<T>, wanted: &std::sync::atomi
 /// 78 ms at a time, and the threads that translate lists 23.8 s, three quarters
 /// of it during a sweep.
 #[cfg(windows)]
-fn table_parts() -> bool {
-    crate::toggled!("VICTORY_TABLE_PARTS")
+const fn table_parts() -> bool {
+    true
 }
 
 /// How long a part of a walk holds the table, and how many it looks at.

@@ -187,10 +187,6 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// and none of them let go until free memory fell under 12 GiB.
 pub(crate) fn available_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    static BY_COMMIT: OnceLock<bool> = OnceLock::new();
-    if !*BY_COMMIT.get_or_init(|| std::env::var_os("VICTORY_IDLE_BY_COMMIT").is_none_or(|v| v != "0")) {
-        return available_physical_ram();
-    }
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -296,9 +292,8 @@ static PLANES_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// in a new block is a page fault for them until the block is mapped. The
 /// device losses of the night of 2026-11-25 were that (run n08: the fault
 /// lay in a texture made in the same tenth of a second, in a new block).
-fn wait_resident() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+const fn wait_resident() -> bool {
+    true
 }
 
 /// The flag memory is made with that [`resident`] waits for.
@@ -499,9 +494,8 @@ pub(crate) fn fallback_heaps() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FALLBACK_HEAPS").is_some_and(|v| v == "1"))
 }
 
-pub(crate) fn keep_freed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
+pub(crate) const fn keep_freed() -> bool {
+    true
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
@@ -724,15 +718,11 @@ fn sweep() {
         crate::resource::let_go_idle();
         trim_unneeded();
     };
-    if crate::toggled!("VICTORY_SWEEP_ASIDE") {
-        if !SWEEPING.swap(true, Ordering::AcqRel) {
-            later(move || {
-                go();
-                SWEEPING.store(false, Ordering::Release);
-            });
-        }
-    } else {
-        go();
+    if !SWEEPING.swap(true, Ordering::AcqRel) {
+        later(move || {
+            go();
+            SWEEPING.store(false, Ordering::Release);
+        });
     }
 }
 
@@ -1822,9 +1812,8 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// made with one all the same: twice the host objects per list, for the
 /// title's 630 lists and for every list made anew.
 /// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
-fn lazy_prelude() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+const fn lazy_prelude() -> bool {
+    true
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -2408,9 +2397,8 @@ static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// before). The clamp charges it with atomics, at least two in a row for
 /// every clamp; in mapped memory on a card of its own each of them
 /// crosses the bus.
-fn card_budget() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
+const fn card_budget() -> bool {
+    true
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -2551,9 +2539,8 @@ const SPARE_KEPT: u64 = 256 << 20;
 /// made theirs anew: some 57 upload buffers of 4 MiB made, zeroed and
 /// freed per frame of gameplay (run 60).
 /// `VICTORY_SCRATCH_POOL=0`: chunks of 4 MiB kept by their list, as before.
-fn scratch_pool() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
+const fn scratch_pool() -> bool {
+    true
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -2959,9 +2946,8 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 /// Run 102 sent up 514 ranges a frame: 514 such passes. The same pieces are hashed either way;
 /// a piece hashed when it need not be, or not hashed when it should, costs
 /// a fetch that finds nothing and loses no shader write.
-fn rehash_runs() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+const fn rehash_runs() -> bool {
+    true
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -3571,9 +3557,8 @@ fn late_most() -> usize {
 /// (`VICTORY_LATE_WAIT_WRITES=0`: it is settled as soon as it is sent, so
 /// the title is told at once, as before; for telling a title that polls
 /// such a value from one that does not).
-fn late_writes() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_WAIT_WRITES").is_none_or(|v| v != "0"))
+const fn late_writes() -> bool {
+    true
 }
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
@@ -3738,8 +3723,8 @@ std::thread_local! {
 /// its frame for nothing. The rounds the title's submissions need are asked for
 /// by them (`crate::port_journal`), and what the next one needs is there when
 /// that is sent.
-fn own_needs_no_records() -> bool {
-    crate::toggled!("VICTORY_PRESENT_ALONE")
+const fn own_needs_no_records() -> bool {
+    true
 }
 
 /// Whether anything is in the air.
@@ -5015,9 +5000,8 @@ mod late_tests {
 /// mapped now fails the joined copy as a whole (it then goes page by page,
 /// zeros for what cannot be read, as a single copy does), where before
 /// only the copy that held it did.
-fn join_copies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES").is_some_and(|v| v == "1"))
+const fn join_copies() -> bool {
+    true
 }
 
 /// Since the last frame-rate line: title buffer copies recorded, and those
@@ -5139,8 +5123,8 @@ fn read_backs(list: &HostList) {
 /// letting go took a share of the relay's "read-backs and lists" (7.7-8.4 ms a
 /// frame of 14 ms landing in settled scenes, 43-62 ms of 49-71 ms in new ones;
 /// run play-20261127-013509-fast).
-pub(crate) fn land_tell_first() -> bool {
-    crate::toggled!("VICTORY_LAND_TELL_FIRST")
+pub(crate) const fn land_tell_first() -> bool {
+    true
 }
 
 fn read_backs_now(list: &HostList) {
@@ -10144,8 +10128,7 @@ struct Batch {
 /// 580 copies a frame, one after the other on the submitting thread, 3.4 to
 /// 6.5 ms (session play-1125-0203).
 fn ahead_of_writes() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AHEAD").is_none_or(|v| v != "0") && wide_refresh() && crate::watch::light())
+    wide_refresh() && crate::watch::light()
 }
 
 /// Whether everything a submission refreshes is brought up to date in one go,
@@ -10286,40 +10269,15 @@ mod written_spans_tests {
 /// next step that writes title memory or runs code of ours, and before the
 /// submission goes on from its steps.
 fn wide_fills() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
+    wide_refresh()
 }
 
-/// Whether a submission's textures are brought up to date on several
-/// threads (`VICTORY_WIDE_TEXTURES=0`: one after the other, where the lists
-/// name them, as before).
-///
-/// They are read, hashed and, if they changed, detiled into their staging
-/// buffers: 5 ms a frame of the submitting thread, for some 16 MB. Each has
-/// its own buffer, notes and lock, and is refreshed by the title's own
-/// threads as it is. They are done before the next step that writes title
-/// memory, as the copies' refreshes are, and before the lists go to the
-/// card. What is new: the note of a list that its upload takes what the
-/// buffer then holds (`texture.rs`, `dirty`) may come ahead of the refresh
-/// an earlier list of the submission asked for, not behind it. The texture
-/// is then uploaded by a later list too, once more than needed.
 fn wide_textures() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
+    wide_refresh()
 }
 
-/// Whether the refreshes of a flush go to the threads longest first
-/// (`VICTORY_LONGEST_FIRST=0`: in the lists' order, as before).
-///
-/// The threads take the next refresh when free, and the flush ends with the
-/// last: the submitting thread waited 2-3 ms a frame at the ends of the
-/// flushes (run 102650's profile), and a long copy taken last (the 90 MB
-/// heap's is refreshed four times a frame) runs alone at the end. The
-/// refreshes of a flush are of different copies and run side by side in any
-/// order already: only which thread takes which, and when, changes.
-fn longest_first_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LONGEST_FIRST").is_none_or(|v| v != "0"))
+const fn longest_first_on() -> bool {
+    true
 }
 
 /// `refreshes` (copy, from, to) longest first, with [`longest_first_on`].
@@ -11116,9 +11074,8 @@ unsafe extern "system" {
 /// title's big pools, see [`copy_mapped`]): putting back what shaders wrote
 /// cost 1.2-1.9 s a frame for 430-800 pieces, 2 ms each whatever their size
 /// (run 24). On by default; `VICTORY_DIRECT_WRITES=0` writes as before.
-fn direct_writes() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
+const fn direct_writes() -> bool {
+    true
 }
 
 /// Copies host memory into title memory after a submission (what shaders
@@ -11269,7 +11226,7 @@ impl Host {
     /// of a list the submitting thread may stand at. Made each time on the
     /// streaming path of 11:55 (`crate::soft::streaming_1155`), as then.
     pub(crate) fn read_back_pooled(&self, size: u64) -> Option<ReadBack> {
-        if crate::soft::streaming_1155() || !crate::toggled!("VICTORY_READ_BACK_POOL") {
+        if crate::soft::streaming_1155() {
             return self.read_back_buffer(size).map(|b| ReadBack { buffer: Some(b), class: 0 });
         }
         let class = size.max(1).next_power_of_two().max(ReadBack::LEAST);

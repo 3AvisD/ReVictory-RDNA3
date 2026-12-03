@@ -238,9 +238,8 @@ struct Card {
 /// ranges declared as written. A write outside them is seen by later
 /// shaders, as before, and goes back to the title the next time a declared
 /// range holds its piece (before: never).
-pub(crate) fn cards() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+pub(crate) const fn cards() -> bool {
+    true
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -426,9 +425,8 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 /// queue also keeps room for the targets (`resource::targets_room_kept`),
 /// a copy is made up to 97 hundredths of the budget (its room was kept),
 /// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
-fn card_room_kept_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
+const fn card_room_kept_on() -> bool {
+    true
 }
 
 /// Title buffers big enough for a copy in the card's memory that were
@@ -2063,10 +2061,8 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
 /// preparing (a declared range is left alone by every refresh, the title's
 /// own copies write title memory and not the copy, and the card runs the
 /// lists only afterwards).
-pub(crate) fn wide_back() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On by default; `VICTORY_WIDE_BACK=0` turns it off.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_none_or(|v| v != "0"))
+pub(crate) const fn wide_back() -> bool {
+    true
 }
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -2381,12 +2377,9 @@ pub(crate) fn take_snapshots() {
     // snapshots are under a megabyte most of the time, one piece of
     // [`WIDE_JOB`] that the submitting thread copied alone (1.4 ms a frame,
     // 15 MB, run 102650). `VICTORY_SNAP_PIECES=0`: pieces of [`WIDE_JOB`].
-    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let piece = if *SMALL.get_or_init(|| std::env::var_os("VICTORY_SNAP_PIECES").is_none_or(|v| v != "0")) {
+    let piece = {
         let bytes: usize = snaps.iter().map(|s| s.2).sum();
         bytes.div_ceil(wide_threads() + 1).next_multiple_of(PIECE).clamp(PIECE, WIDE_JOB)
-    } else {
-        WIDE_JOB
     };
     wide(copy_jobs_of(snaps, piece));
 }
@@ -2990,9 +2983,8 @@ pub(crate) fn send_stats() -> [u64; 4] {
 /// Whether what shaders wrote goes into title memory run by run
 /// ([`put_changed`]; on by default, `VICTORY_EXACT_BACK=0` writes the whole
 /// stretch from the first changed byte to the last, as before).
-pub(crate) fn exact_back() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_BACK").is_none_or(|v| v != "0"))
+pub(crate) const fn exact_back() -> bool {
+    true
 }
 
 /// Since the last frame-rate line: pieces put back by [`put_changed`], the
@@ -7059,8 +7051,8 @@ thread_local! {
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
-fn quick_find() -> bool {
-    crate::toggled!("VICTORY_QUICK_FIND")
+const fn quick_find() -> bool {
+    true
 }
 
 #[inline]
@@ -7129,8 +7121,7 @@ pub(crate) fn with_held_scope<R>(f: impl FnOnce() -> R) -> R {
 /// translating threads, and temporarily inside [`with_held_scope`].
 #[inline]
 fn held_here() -> bool {
-    (crate::list::thin::translating() || HELD_SCOPED.with(|c| c.get() > 0))
-        && crate::toggled!("VICTORY_FOUND_HELD")
+    crate::list::thin::translating() || HELD_SCOPED.with(|c| c.get() > 0)
 }
 
 /// Answers a translating thread keeps for [`HELD_FRAMES`] frames at most:
@@ -8073,9 +8064,8 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 /// MiB lower would not, `exact`). The key is kept with the window so that
 /// an ask finds the same window every time while it lives, as a descriptor
 /// slot and the pass that brings it up to date need ([`find`]).
-fn window_reuse() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_REUSE").is_none_or(|v| v != "0"))
+const fn window_reuse() -> bool {
+    true
 }
 
 /// The longest window made so far, for looking back far enough for windows
@@ -8876,8 +8866,8 @@ thread_local! {
     static RECENT: std::cell::RefCell<([Option<Recent>; 8], usize)> = const { std::cell::RefCell::new(([const { None }; 8], 0)) };
 }
 
-fn recent_on() -> bool {
-    crate::toggled!("VICTORY_RECENT_FIND")
+const fn recent_on() -> bool {
+    true
 }
 
 /// The buffer a recent find says `[address, end)` is in, if nothing in its

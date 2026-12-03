@@ -52,9 +52,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// every vectored handler, and no lighter a wait for it: the emulation does no more than
 /// `pause` either, and the loop looks at its value again after it. On by default;
 /// `VICTORY_PATCH_WAITS=0` emulates each time, as before.
-fn patches_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0"))
+const fn patches_waits() -> bool {
+    true
 }
 
 /// What replaces the 3 bytes of a wait instruction.
@@ -71,9 +70,8 @@ fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
 /// exceptions a second, 2,100 a frame, at five such loops of one function of the title, for
 /// some kilobytes each; ten times what the wait instructions raised. On by default;
 /// `VICTORY_PATCH_CLZERO=0` emulates each time, as before.
-fn patches_clzero() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0"))
+const fn patches_clzero() -> bool {
+    true
 }
 
 /// `jmp rel32` at `at` to `to`, if it reaches.

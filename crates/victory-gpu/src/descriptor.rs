@@ -183,8 +183,7 @@ fn sync_on() -> bool {
 /// them (what a draw reads through a table it made itself, when recorded).
 #[cfg(windows)]
 fn sync_aside() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| sync_on() && std::env::var_os("VICTORY_HEAP_SYNC_ASIDE").is_none_or(|v| v != "0"))
+    sync_on()
 }
 
 /// How long that thread waits for a submission before it makes a round of its
@@ -695,13 +694,8 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// against 13.3, the submitting thread's wait for it 2.0 ms against 2.2-2.6;
 /// the picture the same).
 #[cfg(windows)]
-fn sync_in_place() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SYNC_IN_PLACE") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_none_or(|v| v != "0"))
+const fn sync_in_place() -> bool {
+    true
 }
 
 /// Of [`sync_heaps`]'s page jobs since the last frame line, on all threads:
@@ -867,10 +861,6 @@ fn changed_slots(
 /// dropped, as before.
 #[cfg(windows)]
 pub(crate) fn lent_heap() -> Option<usize> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
-        return None;
-    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     heaps
         .iter()
@@ -1282,9 +1272,8 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
-fn inline() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
+const fn inline() -> bool {
+    true
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1714,8 +1703,8 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<(u64, u64
 /// views are written once when they are made (most of them) stay as they
 /// were.
 #[cfg(windows)]
-fn waiting_again() -> bool {
-    crate::toggled!("VICTORY_WAITING_AGAIN")
+const fn waiting_again() -> bool {
+    true
 }
 
 /// Whether [`waiting_again`] also makes the host copy of a texture the host

@@ -207,9 +207,8 @@ fn early_budgets() -> (u64, u64) {
 /// the waitress's face for the whole diner scene (run n01), none in other
 /// runs. So the pass ahead of a bake takes those slots too, and its uploads
 /// wait for title memory that is being remapped (`crate::texture` `BAKING`).
-fn bake_exact() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
+const fn bake_exact() -> bool {
+    true
 }
 
 /// Whether a texture found changed since its upload by a look is looked at
@@ -250,9 +249,8 @@ pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), Ato
 /// GB a frame in 31 submissions, 0.49 s of snapshots and 0.28 s of
 /// comparing (run 28). On by default; `VICTORY_WRITE_SKIP=0` declares
 /// every such range, as before.
-fn write_skip() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
+const fn write_skip() -> bool {
+    true
 }
 
 /// A run of indirect records clamped in one pass ([`windows`]): the host
@@ -317,9 +315,8 @@ const WINDOW_MOST: u64 = 64;
 /// (`crate::indirect::bound_ahead`); a tail record that looks real is
 /// charged what it asks, a few thousand of 2^27. And arguments the title's CPU side changes are seen as
 /// before, at the next submission.
-fn windows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
+const fn windows() -> bool {
+    true
 }
 
 /// Whether indirect executions of one record are clamped in batches
@@ -835,9 +832,8 @@ const HEAP_ROUND: u64 = 16;
 /// sixteenth frame (72,000 slots; run record-1: 11 ms a pass in the lines
 /// without such a pass, 22 in those of ten frames with one). A slot is
 /// looked at as often as before.
-fn heap_spread() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_none_or(|v| v != "0"))
+const fn heap_spread() -> bool {
+    true
 }
 
 /// The host copy and range the buffer view of each of a heap's slots reads
@@ -1097,26 +1093,16 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 /// only wants bringing up to date, and the ones whose memory went (letting
 /// their host copies go is what makes room). What is uploaded while the
 /// card has room is the same either way.
-fn full_card_pass() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
+const fn full_card_pass() -> bool {
+    true
 }
 
-/// Whether a texture that has its host copy is still brought up to date
-/// while the card has no room for new ones (`VICTORY_REUPLOAD_WHEN_FULL=0`:
-/// no).
-fn reupload_when_full() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
+const fn reupload_when_full() -> bool {
+    true
 }
 
-/// Whether a slot written with a view of a texture whose host copy exists
-/// and holds what the view shows is made while the card has no room
-/// (`VICTORY_FULL_KNOWN_COPY`, on; `0`: held back as one that needs a new
-/// copy, as before). Held back, the slot stayed null (black) for as long
-/// as the card had no room, although its texture was on the card already.
-pub(crate) fn full_known_copy() -> bool {
-    crate::toggled!("VICTORY_FULL_KNOWN_COPY")
+pub(crate) const fn full_known_copy() -> bool {
+    true
 }
 
 /// Slots made while the card had no room because their texture's host copy
@@ -1209,8 +1195,8 @@ mod regrow_tests {
 /// so its levels waited until the card was back under the policy's line
 /// ([`regrow_small`]), while the line's drain let go of 3.8 GB of idle
 /// copies by its own order in those seconds.
-fn small_asks_room() -> bool {
-    crate::toggled!("VICTORY_SMALL_ASKS_ROOM")
+const fn small_asks_room() -> bool {
+    true
 }
 
 /// The bytes a slot's texture the card had no room for would take
@@ -1283,8 +1269,8 @@ fn regrow_small(memory: Option<[u64; 4]>) {
 /// play-20261128-105108-fast-softpages the card stood at 85 to 88 % for
 /// minutes, so the small ones got their levels only in the moments the
 /// card dipped under 85 %, while new textures were made whole beside them.
-fn regrow_by_room() -> bool {
-    crate::toggled!("VICTORY_REGROW_BY_ROOM")
+const fn regrow_by_room() -> bool {
+    true
 }
 
 /// How many of the textures made small (`made`: title memory start and
@@ -5759,7 +5745,7 @@ impl State {
             let mut now = MemoStamp::now(list);
             let mut buf_epoch = list.buffer_epoch();
             let frame = now.moment >> 32;
-            let entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
+            let entry_quick = memo_on();
             let stores = STORES.get();
             let tested_depth = TESTED_DEPTH.get().0;
             let mut last: (usize, Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>) =
@@ -7025,8 +7011,8 @@ fn ready_once() -> bool {
 /// same and, for work on copies and states, while the [`MemoStamp`] is.
 /// What is remembered is noted with the switch off too, so that it can be
 /// turned on while the title runs (`VICTORY_AB`).
-fn memo_on() -> bool {
-    crate::toggled!("VICTORY_DRAW_MEMO")
+const fn memo_on() -> bool {
+    true
 }
 
 /// When a memo of [`memo_on`] was made: the list's epoch after the work
@@ -7145,7 +7131,7 @@ const ROOMS_MOST: usize = 32;
 pub(crate) static ROOM_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn rooms() -> bool {
-    !crate::soft::streaming_1155() && crate::toggled!("VICTORY_MEMO_ROOMS")
+    !crate::soft::streaming_1155()
 }
 
 impl Drop for EntriesReady {
@@ -7718,9 +7704,8 @@ const QUAD_STRIP: u32 = 20;
 /// scissors, blend factor, stencil ref, depth bounds) are skipped when the
 /// host list already holds the same state (`VICTORY_BIND_CACHE=0`: set every
 /// time).
-fn bind_cache() -> bool {
-    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
+const fn bind_cache() -> bool {
+    true
 }
 
 fn same_viewport(a: &D3D12_VIEWPORT, b: &D3D12_VIEWPORT) -> bool {

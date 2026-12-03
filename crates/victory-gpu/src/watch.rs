@@ -3119,11 +3119,75 @@ fn open_range_shared(g: &Guards, start: usize, end: usize) -> usize {
     if first >= last {
         return 0;
     }
-    let mut opened = 0;
-    for block in PROTECTED.set_in(first, last) {
-        opened += open_one_shared(g, block);
+    let targets: Vec<usize> = PROTECTED.set_in(first, last).collect();
+    match targets.len() {
+        0 => return 0,
+        1 => return open_one_shared(g, targets[0]),
+        _ => {}
     }
-    opened
+    // Coalesce multi-block opens into one sorted Claims::wait_for + one
+    // contiguous-run unguard() so contiguous 64 KiB blocks share a single
+    // VirtualProtect syscall instead of one per block.
+    let mut claims = targets.clone();
+    loop {
+        let _held = Claims::wait_for(&claims);
+        let live: Vec<usize> = targets.iter().copied().filter(|&b| g.protected.contains(b)).collect();
+        if live.is_empty() {
+            return 0;
+        }
+        let mut aliased_map: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut need_more = false;
+        let mut expanded = claims.clone();
+        for &b in &live {
+            if g.aliased.contains(b) {
+                let mut others: Vec<usize> =
+                    crate::inplace::pages_of(b * BLOCK).into_iter().map(|p| p / BLOCK).collect();
+                others.push(b);
+                others.sort_unstable();
+                others.dedup();
+                for &o in &others {
+                    if claims.binary_search(&o).is_err() {
+                        need_more = true;
+                        expanded.push(o);
+                    }
+                }
+                aliased_map.push((b, others));
+            }
+        }
+        if need_more {
+            expanded.sort_unstable();
+            expanded.dedup();
+            claims = expanded;
+            continue;
+        }
+        let here = live.len();
+        let mut blocks = live;
+        if !aliased_map.is_empty() {
+            let one = open_one_view();
+            for (block, others) in aliased_map {
+                g.aliased.remove(block);
+                crate::soft::view_opened(block * BLOCK, BLOCK);
+                for other in others {
+                    if one {
+                        g.clean.remove(other);
+                        PUBLISHED.clear(other);
+                        continue;
+                    }
+                    g.aliased.remove(other);
+                    if !(first..last).contains(&other) && g.protected.contains(other) {
+                        blocks.push(other);
+                    }
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            ALIASES[1].fetch_add(
+                blocks.len().saturating_sub(here) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        unguard(g, &blocks);
+        return here;
+    }
 }
 
 /// Waits, holding [`GUARDS`] shared, for who is guarding blocks of

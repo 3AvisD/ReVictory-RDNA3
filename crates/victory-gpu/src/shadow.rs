@@ -2170,7 +2170,7 @@ pub(crate) fn kept_threads() -> usize {
 fn wide_threads_for(setting: Option<&str>, logical: Option<usize>) -> usize {
     match setting.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
         Some(n) => n.min(31),
-        None => logical.map_or(4, |n| n / 4).clamp(2, 6),
+        None => logical.map_or(4, |n| n / 4).clamp(2, 8),
     }
 }
 
@@ -2638,19 +2638,19 @@ mod wide_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A quarter of the processors, 2 to 6, unless `VICTORY_WIDE_THREADS`
+    /// A quarter of the processors, 2 to 8, unless `VICTORY_WIDE_THREADS`
     /// gives a number (at most 31; 0 and words are ignored).
     #[test]
     fn helpers_are_a_quarter_of_the_processors_or_as_asked() {
-        assert_eq!(wide_threads_for(None, Some(32)), 6);
+        assert_eq!(wide_threads_for(None, Some(32)), 8);
         assert_eq!(wide_threads_for(None, Some(16)), 4);
         assert_eq!(wide_threads_for(None, Some(4)), 2);
         assert_eq!(wide_threads_for(None, None), 4);
         assert_eq!(wide_threads_for(Some("12"), Some(32)), 12);
         assert_eq!(wide_threads_for(Some(" 10 "), Some(32)), 10);
         assert_eq!(wide_threads_for(Some("64"), Some(32)), 31);
-        assert_eq!(wide_threads_for(Some("0"), Some(32)), 6);
-        assert_eq!(wide_threads_for(Some("many"), Some(32)), 6);
+        assert_eq!(wide_threads_for(Some("0"), Some(32)), 8);
+        assert_eq!(wide_threads_for(Some("many"), Some(32)), 8);
     }
 
     /// Every job runs once, however many there are, and `wide` returns

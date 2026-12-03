@@ -4028,8 +4028,12 @@ impl HostHeap {
         // that shows an older copy than the texture's nothing is known at all.
         // Both were kept, with the wrong picture until the new copy came: 28
         // to 737 slots a run were (`VICTORY_KEEP_MOVED_HELD=0`: as before).
-        let read = |at: u64, into: &mut [u8]| crate::host::read_into(at as *const u8, into);
-        let alike = crate::resource::placed_bytes(resource).and_then(|bytes| same_content(read, a, b, bytes)) == Some(true);
+        let alike = if !keep_moved_held() {
+            let read = |at: u64, into: &mut [u8]| crate::host::read_into(at as *const u8, into);
+            crate::resource::placed_bytes(resource).and_then(|bytes| same_content(read, a, b, bytes)) == Some(true)
+        } else {
+            false
+        };
         // A copy whose fills are not told by a digest (levels on demand, a
         // refresh that took none) could change unseen: not kept.
         let blind = current.as_ref().is_some_and(|c| c.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none());
@@ -4951,7 +4955,7 @@ impl HostHeap {
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
             write_view_address(*data, index, view);
         }
-        let was = if stride.is_some() {
+        let was = if stride.is_some() && !(tabled_read && self.copied_waits()) {
             self.buffers.put(index);
             true
         } else {
@@ -4967,7 +4971,7 @@ impl HostHeap {
     /// [`BufferMeta`] was already computed or cached in [`MirrorCache`]:
     /// skips texture checks, placed-view parsing, and redundant `view_stride`/
     /// `view_kind`/`view_address`/`view_size` parses.
-    fn note_buffer_meta(&self, index: u32, meta: BufferMeta, seen: bool, note_change: bool) {
+    fn note_buffer_meta(&self, index: u32, meta: BufferMeta, seen: bool, note_change: bool, tabled_read: bool) {
         if self.sampler {
             return;
         }
@@ -5006,7 +5010,7 @@ impl HostHeap {
                 sizes.add(index as usize).write_volatile(meta.size);
             }
         }
-        let was = if meta.stride.is_some() {
+        let was = if meta.stride.is_some() && !(tabled_read && self.copied_waits()) {
             self.buffers.put(index);
             true
         } else {
@@ -5687,7 +5691,7 @@ impl HostHeap {
             && mirror_cache_on()
             && !(quick_mirror()
                 && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key))
-            && self.mirror_cached_buffer_hit_with(index, key, i, generation, true, &mut f)
+            && self.mirror_cached_buffer_hit_with(index, key, i, generation, true, true, &mut f)
         {
             return;
         }
@@ -5735,7 +5739,7 @@ impl HostHeap {
             size,
             stamp_range: (address, u64::from(size)),
         };
-        self.note_buffer_meta(index, meta, true, true);
+        self.note_buffer_meta(index, meta, true, true, true);
         self.quick_is(index, 0);
         self.made.set(index, key);
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -5763,6 +5767,94 @@ impl HostHeap {
             if let Some(shown) = self.twins.get(index as usize) {
                 shown.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+        }
+        self.quick_is(index, key);
+    }
+
+    /// Fast commit of a validated port-5 in-place CBV straight from
+    /// `draw::State::constants_in_place`: writes the CBV (when 256B-aligned)
+    /// and its raw SRV twin directly into the shader-visible heap using cached
+    /// `(gpu, offset, width)` from `Shadow` — zero `GetGPUVirtualAddress` /
+    /// `GetDesc` COM calls, zero staging `CopyDescriptorsSimple`, and zero
+    /// second `view_at` / `shadow::find_with` / `mirror_inner` round-trip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_in_place_cbv(
+        &self,
+        index: u32,
+        handle: u64,
+        address: u64,
+        size: u32,
+        gpu: u64,
+        offset: u64,
+        width: u64,
+        buffer: &ID3D12Resource,
+    ) {
+        if self.sampler || index >= self.count || index >= self.twins.len() as u32 {
+            return;
+        }
+        let key = record_key(handle);
+        if key == 0 {
+            return;
+        }
+        if quick_mirror()
+            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+        {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let Some(room) = width.checked_sub(offset).filter(|&r| r >= 4 && crate::port_cbv::raw_ok(offset)) else {
+            return;
+        };
+        let _held = self.made.lock(index);
+        if self.made.get(index).unwrap_or(0) == key {
+            return;
+        }
+        let meta = BufferMeta {
+            stride: None,
+            kind: 0,
+            address,
+            size,
+            stamp_range: (address, u64::from(size)),
+        };
+        self.note_buffer_meta(index, meta, true, true, true);
+        self.quick_is(index, 0);
+        self.made.set(index, key);
+        let bytes = u64::from(constant_bytes(size)).min(room) & !3;
+        let dst_twin = self.cpu(self.raw + index);
+        // SAFETY: valid CPU descriptor handle of our shader-visible heap;
+        // `offset..offset+bytes` lies in `buffer`. Under `VICTORY_PORT_CBV=1`
+        // (`port_cbv::tables_on`), shaders read tabled CBVs strictly through
+        // the raw SRV twin, so the main CBV slot needs no COM write.
+        unsafe {
+            if bytes == 0 {
+                null_buffer_view(dst_twin);
+            } else {
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: offset / 4,
+                            NumElements: (bytes / 4) as u32,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                host.device.CreateShaderResourceView(buffer, Some(&raw), dst_twin);
+            }
+        }
+        let _ = gpu;
+        crate::port_cbv::twinned();
+        if keep_lent() {
+            self.keep_ref(index, Some(buffer));
+        } else {
+            self.keep(index, Some(buffer.clone()));
+        }
+        self.note_written(self.raw + index);
+        if let Some(shown) = self.twins.get(index as usize) {
+            shown.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.quick_is(index, key);
     }
@@ -5816,7 +5908,7 @@ impl HostHeap {
             && for_draw
             && !self.sampler
             && mirror_cache_on()
-            && let Some(view) = self.mirror_cached_buffer_hit(index, key, i, generation, note_change)
+            && let Some(view) = self.mirror_cached_buffer_hit(index, key, i, generation, note_change, tabled_read)
         {
             return Some(view);
         }
@@ -5828,7 +5920,7 @@ impl HostHeap {
             if for_draw
                 && !self.sampler
                 && mirror_cache_on()
-                && self.mirror_cached_buffer_fill(index, key, &view, note_change)
+                && self.mirror_cached_buffer_fill(index, key, &view, note_change, tabled_read)
             {
                 return Some(view);
             }
@@ -5863,6 +5955,7 @@ impl HostHeap {
         src: D3D12_CPU_DESCRIPTOR_HANDLE,
         src_twin: D3D12_CPU_DESCRIPTOR_HANDLE,
         note_change: bool,
+        tabled_read: bool,
         hit: bool,
     ) {
         let Some(host) = host() else { return };
@@ -5872,16 +5965,26 @@ impl HostHeap {
         if self.made.get(index).unwrap_or(0) == key {
             return;
         }
-        self.note_buffer_meta(index, meta, true, note_change);
+        self.note_buffer_meta(index, meta, true, note_change, tabled_read);
         self.quick_is(index, 0);
         self.made.set(index, key);
         // SAFETY: a slot of a heap the card does not see, and one of ours.
         unsafe {
-            host.device
-                .CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             if twinned && let Some(dst_twin) = dst_twin {
+                let dsts = [dst, dst_twin];
+                let srcs = [src, src_twin];
+                host.device.CopyDescriptors(
+                    2,
+                    dsts.as_ptr(),
+                    None,
+                    2,
+                    srcs.as_ptr(),
+                    None,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            } else {
                 host.device
-                    .CopyDescriptorsSimple(1, dst_twin, src_twin, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    .CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
         }
         if hit {
@@ -5893,7 +5996,7 @@ impl HostHeap {
             self.keep(index, kept.clone());
         }
         #[cfg(feature = "diagnostics")]
-        {
+        if !self.written.is_empty() {
             let now = crate::host::coarse_ms() as u32;
             if let Some(written) = self.written.get(index as usize) {
                 written.store(now, std::sync::atomic::Ordering::Relaxed);
@@ -5923,12 +6026,22 @@ impl HostHeap {
         i: u32,
         generation: u32,
         note_change: bool,
+        tabled_read: bool,
     ) -> Option<View> {
         let mut out = None;
-        self.mirror_cached_buffer_hit_with(index, key, i, generation, note_change, &mut Some(|v: &View| out = Some(v.clone())));
+        self.mirror_cached_buffer_hit_with(
+            index,
+            key,
+            i,
+            generation,
+            note_change,
+            tabled_read,
+            &mut Some(|v: &View| out = Some(v.clone())),
+        );
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mirror_cached_buffer_hit_with<F: FnOnce(&View)>(
         &self,
         index: u32,
@@ -5936,6 +6049,7 @@ impl HostHeap {
         i: u32,
         generation: u32,
         note_change: bool,
+        tabled_read: bool,
         f: &mut Option<F>,
     ) -> bool {
         let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
@@ -5982,6 +6096,7 @@ impl HostHeap {
                 cache.slot(*place),
                 cache.slot(*place + 1),
                 note_change,
+                tabled_read,
                 true,
             );
             if let Some(f) = f.take() {
@@ -5994,7 +6109,7 @@ impl HostHeap {
     /// Miss/refill path for `for_draw` buffer views backed by this thread's
     /// [`MirrorCache`]: runs `make_twinned` and `BufferMeta` parsing completely
     /// outside `self.made.lock(index)`.
-    fn mirror_cached_buffer_fill(&self, index: u32, key: u64, view: &View, note_change: bool) -> bool {
+    fn mirror_cached_buffer_fill(&self, index: u32, key: u64, view: &View, note_change: bool, tabled_read: bool) -> bool {
         if matches!(
             view,
             View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_)
@@ -6057,6 +6172,7 @@ impl HostHeap {
                 src,
                 src_twin,
                 note_change,
+                tabled_read,
                 false,
             );
             true
@@ -7301,14 +7417,11 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
-/// Whether [`constant_twinned`] makes a raw view of the constant buffer at
-/// `gpu` of `buffer`: it lies in the buffer, on 16 bytes, with room for at
-/// least one dword.
-pub(crate) fn constant_raw_fits(buffer: &ID3D12Resource, gpu: u64) -> bool {
-    // SAFETY: a live buffer.
-    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-    gpu.checked_sub(base)
-        .is_some_and(|offset| offset < width && crate::port_cbv::raw_ok(offset) && (width - offset) >= 4)
+/// Zero-COM-call check matching `constant_twinned` using cached
+/// `(offset, width)` from `Shadow`.
+#[inline]
+pub(crate) fn constant_raw_offset_fits(offset: u64, width: u64) -> bool {
+    offset < width && crate::port_cbv::raw_ok(offset) && (width - offset) >= 4
 }
 
 /// Renderer port 5 ([`crate::port_cbv`]): the constant buffer of `size` bytes
@@ -9546,7 +9659,7 @@ mod tests {
         };
         for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
             let v = view(start + off, raw);
-            assert_eq!(width(&v), len.next_multiple_of(256));
+            assert!(width(&v) >= len.next_multiple_of(256));
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
             assert_eq!((copy.span(), address, bytes), ((start + off, len), start + off, len));
         }

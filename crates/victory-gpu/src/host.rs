@@ -2541,7 +2541,7 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 const SPARE_MOST: u64 = 64 << 20;
-const SPARE_KEPT: u64 = 128 << 20;
+const SPARE_KEPT: u64 = 256 << 20;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2694,11 +2694,8 @@ fn shared_spare_limit(limited: bool) -> u64 {
 }
 
 fn shared_bucket_for(size: u64, nvidia_mode: bool) -> u64 {
-    if nvidia_mode && size > 0 && size <= SHARED_SPARE_MAX_ONE {
-        size.max(SHARED_SPARE_MIN_BUCKET).next_power_of_two()
-    } else {
-        size
-    }
+    let cap = if nvidia_mode { SHARED_SPARE_MAX_ONE } else { 2 << 20 };
+    if size > 0 && size <= cap { size.max(SHARED_SPARE_MIN_BUCKET).next_power_of_two() } else { size }
 }
 
 pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
@@ -10631,6 +10628,10 @@ impl Batch {
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
+        }
+        if spans.len() > 1 {
+            let sr: Vec<(usize, usize)> = spans.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
+            if !sr.is_empty() { crate::soft::guard_views_ranges(&sr); }
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);

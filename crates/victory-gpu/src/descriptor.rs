@@ -105,16 +105,18 @@ impl Heap {
 
     /// The handle of descriptor `index` of this heap.
     #[cfg(windows)]
+    #[inline]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        let shift = increment_shift(self.desc.kind)?;
+        (index < self.desc.count).then(|| self.start + (u64::from(index) << shift))
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 }
@@ -1046,8 +1048,16 @@ impl Drop for Heap {
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth, and the console's unbounded samplers, sized as samplers).
+#[inline]
 fn increment(kind: u32) -> Option<u32> {
     [32, 16, 128, 128, 16].get(kind as usize).copied()
+}
+
+/// Log2 of [`increment`] so `Heap::index` / `Heap::handle` use 1-cycle shifts
+/// instead of runtime 64-bit integer division (~300k calls/frame).
+#[inline]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5u32, 4, 7, 7, 4].get(kind as usize).copied()
 }
 
 /// The console's heap type 4: samplers without a size limit (GDK gen9).

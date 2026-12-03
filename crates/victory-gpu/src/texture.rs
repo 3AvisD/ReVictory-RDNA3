@@ -2554,8 +2554,22 @@ pub(crate) fn holds_at(resource: This, address: u64, first: u32) -> HeldThere {
     } else {
         (size, held)
     };
-    let mut read = vec![0u8; size];
-    held_there(crate::host::read_there(address as *const u8, &mut read), &read, held)
+    thread_local! {
+        static HOLDS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    HOLDS_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.len() < size {
+            scratch.resize(size, 0);
+        }
+        let read = &mut scratch[..size];
+        let res = held_there(crate::host::read_there(address as *const u8, read), read, held);
+        if scratch.capacity() > (4 << 20) {
+            scratch.clear();
+            scratch.shrink_to(4 << 20);
+        }
+        res
+    })
 }
 
 /// Whether a texture moved to a place with fewer of its levels is told by

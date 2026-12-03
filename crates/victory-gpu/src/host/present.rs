@@ -12,10 +12,11 @@ pub(super) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-pub(super) const BUFFERS: u32 = 2;
+pub(super) const BUFFERS: u32 = 3;
 
 pub(super) struct Presenter {
     pub(super) swap_chain: IDXGISwapChain3,
+    pub(super) allow_tearing: bool,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) format: DXGI_FORMAT,
@@ -651,13 +652,18 @@ impl Host {
                 fg.resizing();
             }
             // SAFETY: no back buffer is held; every submission was waited for.
+            let flags = if p.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
                     BUFFERS,
                     buffer_width,
                     buffer_height,
                     format,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    flags,
                 )
             };
             match resized {
@@ -1001,7 +1007,15 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let mut status = p.swap_chain.Present(0, present_flags);
+            if p.allow_tearing && status == DXGI_ERROR_INVALID_CALL {
+                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 if let Some(fg) = p.framegen.as_mut() {
@@ -1037,6 +1051,19 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let allow_tearing = factory
+                .cast::<IDXGIFactory5>()
+                .ok()
+                .is_some_and(|f5| {
+                    let mut supported: windows::core::BOOL = false.into();
+                    f5.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        (&raw mut supported).cast(),
+                        size_of::<windows::core::BOOL>() as u32,
+                    )
+                    .is_ok()
+                        && supported.as_bool()
+                });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -1048,6 +1075,11 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             // Frame generation swap chain: NVIDIA Streamline DLSS-G when active
@@ -1072,12 +1104,14 @@ impl Host {
                 })
             });
             let (framegen, dlss_fg, swap_chain) = made?;
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, buffers = BUFFERS, allow_tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                allow_tearing,
                 width,
                 height,
                 format,

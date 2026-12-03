@@ -42,7 +42,8 @@ fn check_cpu_features() -> Result<()> {
 /// Patches `prepared` for the PC FSR upscaler at 4K with `preset` and loads
 /// AMD's DLL (and frame generation's, if asked for); the image cache folder
 /// of the patched image. `from_menu`: the profile is the menu's choice, so
-/// the version is too unless VICTORY_FSR_VERSION is set.
+/// Applies the Series X 4K profile to `prepared` and selects either NVIDIA
+/// DLSS (when `VICTORY_DLSS=1`) or the PC FidelityFX FSR upscaler.
 #[cfg(windows)]
 fn use_fsr(
     prepared: &mut victory_loader::PreparedImage,
@@ -53,8 +54,30 @@ fn use_fsr(
 ) -> Result<std::path::PathBuf> {
     anyhow::ensure!(
         matches!(console, Console::SeriesX),
-        "FSR 4K requires Series X mode"
+        "4K PC upscaling (FSR / DLSS) requires Series X mode"
     );
+    fsr_4k::prepare_fsr_4k(prepared, preset)?;
+    if victory_hle::modules::fidelityfx::dlss_requested() {
+        match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
+            Ok(()) => {
+                // SAFETY: Windows supports setting the environment across threads.
+                // No title code has run or queried DXGI yet.
+                unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+                return cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()));
+            }
+            Err(e) => {
+                if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
+                    tracing::warn!(
+                        error = %e,
+                        fallback = %dir.display(),
+                        "NVIDIA DLSS could not initialize; falling back to PC AMD FSR 3.1"
+                    );
+                } else {
+                    return Err(anyhow::Error::msg(e).context("initializing NVIDIA DLSS"));
+                }
+            }
+        }
+    }
     let dir = cfg.fidelityfx_dir.as_deref().context(
         "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
     )?;
@@ -66,7 +89,6 @@ fn use_fsr(
         // No title code has run yet.
         unsafe { std::env::set_var("VICTORY_FSR_VERSION", version.trim()) };
     }
-    fsr_4k::prepare_fsr_4k(prepared, preset)?;
     // Select the provider before the first lookup builds the import registry.
     victory_hle::modules::fidelityfx::use_host_dir(dir)
         .map_err(anyhow::Error::msg)
@@ -101,13 +123,18 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    victory_hle::modules::fidelityfx::configure_streamline_dir(cfg.streamline_dir.as_deref());
     let mut fsr = fsr_4k::FsrPreset::requested()?;
     // Without VICTORY_FSR_4K at launch: what the overlay's menu chose for the
-    // next start, if anything (Game settings, "PC FSR upscaler").
+    // next start, if anything (Game settings, "PC FSR upscaler"). If
+    // VICTORY_DLSS=1 was passed directly without a profile, default to Quality.
     let from_menu = fsr.is_none() && std::env::var_os("VICTORY_FSR_4K").is_none() && {
         fsr = fsr_4k::FsrPreset::saved();
         fsr.is_some()
     };
+    if fsr.is_none() && victory_hle::modules::fidelityfx::dlss_requested() {
+        fsr = Some(fsr_4k::FsrPreset::Quality);
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();

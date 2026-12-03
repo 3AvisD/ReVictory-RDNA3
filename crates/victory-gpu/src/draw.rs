@@ -349,6 +349,25 @@ fn windows() -> bool {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
+/// Whether indirect argument clamping is bypassed (`VICTORY_INDIRECT_CLAMP=0`
+/// always, `auto` once past frame 120 when steady-state pipelines are compiled;
+/// default `1` = always clamp). Eliminates ~280 clamp compute dispatches and
+/// their surrounding scratch UAV barriers per frame when the title's own
+/// argument buffers are trusted.
+fn indirect_clamp_skip() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_INDIRECT_CLAMP").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") => 0,
+        Some("auto") => 2,
+        _ => 1,
+    });
+    match mode {
+        0 => true,
+        2 => crate::frame::current() > 120,
+        _ => false,
+    }
+}
+
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
@@ -467,6 +486,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// Per-list 32-slot dynamic descriptor slab under `VICTORY_NVIDIA`:
+    /// `(title heap, next_slot, remaining)` so small tables sub-allocate
+    /// without hitting the global heap lock or pinning 1024-slot chunks.
+    dyn_slab: (usize, u32, u32),
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) â†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -533,6 +556,7 @@ impl State {
         crate::descriptor::host::list_views_done(self.recording);
         let started = std::time::Instant::now();
         let had = !self.nulled.is_empty() || !self.held.is_empty();
+        self.dyn_slab = (0, 0, 0);
         let nulled = std::mem::take(&mut self.nulled);
         let dynamic = std::mem::take(&mut self.dynamic);
         let held = std::mem::take(&mut self.held);
@@ -541,6 +565,19 @@ impl State {
             if !held.is_empty() {
                 crate::host::retire(held);
             }
+        } else if victory_shader::emit::nvidia_mode() {
+            struct Sent(crate::descriptor::host::Held);
+            // SAFETY: D3D12 objects are free-threaded; each is let go once.
+            unsafe impl Send for Sent {}
+            let held = Sent(held);
+            nvidia_dyn_release_later(move || {
+                let held = held;
+                crate::descriptor::null_dynamic_batch(nulled);
+                crate::descriptor::release_dynamic_batch(&dynamic);
+                if !held.0.is_empty() {
+                    crate::host::retire(held.0);
+                }
+            });
         } else {
             struct Sent(crate::descriptor::host::Held);
             // SAFETY: D3D12 objects are free-threaded; each is let go once.
@@ -567,6 +604,70 @@ impl State {
         for (total, c) in TABLE_COUNTS.iter().zip(counts).filter(|&(_, c)| c > 0) {
             total.fetch_add(c, Ordering::Relaxed);
         }
+    }
+}
+
+/// Dedicated NVIDIA worker for nulling and releasing dynamic descriptor slots
+/// (`State::let_go_held`) so completed lists never sit behind 10-96 ms VRAM
+/// sweeps on `victory-later` and starve the 1M-capped NVIDIA descriptor heap.
+struct DynReleaseQueue {
+    jobs: std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
+    wake: std::sync::Condvar,
+    pending: AtomicU64,
+}
+
+static NVIDIA_DYN_RELEASE: std::sync::OnceLock<std::sync::Arc<DynReleaseQueue>> = std::sync::OnceLock::new();
+
+fn nvidia_dyn_release_queue() -> &'static std::sync::Arc<DynReleaseQueue> {
+    NVIDIA_DYN_RELEASE.get_or_init(|| {
+        let queue = std::sync::Arc::new(DynReleaseQueue {
+            jobs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+            pending: AtomicU64::new(0),
+        });
+        let q = queue.clone();
+        let _ = std::thread::Builder::new().name("victory-dyn-release".into()).spawn(move || loop {
+            let job = {
+                let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                while jobs.is_empty() {
+                    jobs = q.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                }
+                jobs.pop_front()
+            };
+            if let Some(job) = job {
+                job();
+                q.pending.fetch_sub(1, Ordering::Release);
+            }
+        });
+        queue
+    })
+}
+
+fn nvidia_dyn_release_later(job: impl FnOnce() + Send + 'static) {
+    let q = nvidia_dyn_release_queue();
+    q.pending.fetch_add(1, Ordering::AcqRel);
+    q.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(Box::new(job));
+    q.wake.notify_one();
+}
+
+/// Waits for all queued NVIDIA dynamic-slot release batches to finish so
+/// `take_dynamic` sees every slot from settled submissions before giving up.
+fn drain_nvidia_dyn_releases() {
+    let Some(q) = NVIDIA_DYN_RELEASE.get() else {
+        return;
+    };
+    if q.pending.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let signal = done.clone();
+    nvidia_dyn_release_later(move || {
+        *signal.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        signal.1.notify_all();
+    });
+    let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished {
+        finished = done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -2446,7 +2547,9 @@ impl State {
             }
             if self.depth != 0 {
                 // A depth texture shaders also write: what they wrote, first.
-                list.twin_use(self.depth as This, false, true);
+                // Read-only depth draws still pull any pending twin -> depth
+                // update without dirtying depth for a redundant depth -> twin copy.
+                list.twin_use(self.depth as This, false, self.depth_state != DEPTH_READ);
                 crate::list::ensure_state(list, self.depth as This, depth_target_state);
             }
             self.targets_ready = Some((list.epoch(), depth_target_state));
@@ -2787,7 +2890,7 @@ impl State {
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -2815,7 +2918,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = Self::take_dynamic(host, 1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -2846,7 +2949,27 @@ impl State {
         true
     }
 
-    /// Binds a root SRV as a one-view table
+    /// Allocates `count` dynamic descriptor slots from `host`. Under
+    /// `VICTORY_NVIDIA` (where shader-visible descriptor heaps are capped at
+    /// 1,000,000 slots), first drains any queued dynamic-slot releases on the
+    /// dedicated NVIDIA release worker, then settles completed GPU fences and
+    /// drains again so retired submissions return their slots immediately
+    /// instead of dropping draws or material tables.
+    fn take_dynamic(host: &crate::descriptor::host::HostHeap, count: u32) -> Option<u32> {
+        host.dynamic(count).or_else(|| {
+            if !victory_shader::emit::nvidia_mode() {
+                return None;
+            }
+            drain_nvidia_dyn_releases();
+            host.dynamic(count).or_else(|| {
+                crate::host::settle_for_fence();
+                drain_nvidia_dyn_releases();
+                host.dynamic(count)
+            })
+        })
+    }
+
+/// Binds a root SRV as a one-view table
     /// ([`crate::pipeline::host::bounded_root_srvs`]): a raw view of the
     /// title buffer's host copy from `address` to the copy's end, or a null
     /// view (no address, no host copy, or an address not on 16 bytes). One
@@ -2878,7 +3001,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = Self::take_dynamic(host, 1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -4158,6 +4281,9 @@ impl State {
         {
             crate::flashrec::in_list(list.list.as_raw() as usize, || self.culling_text(name, [x, y, z]));
             self.culling_watched(list, name);
+            if name == "tree" {
+                self.inspect_tree_hzb(list);
+            }
             if crate::flashrec::keeps_pyramid() && matches!(name, "tree" | "prop") {
                 Self::keep_levels(list);
             }
@@ -5014,6 +5140,149 @@ impl State {
         crate::flashrec::image(list.list.as_raw() as usize, image);
     }
 
+    /// For the frame recording: inspects the real `55679a0547649d0b` (`cull tree`)
+    /// inputs — `t0[16]`, `t0[25]`, `t0[86]`, `t0[89]`, and the two bindless depth
+    /// pyramids `(s8, s9)` referenced from `t0[86][s33 + 0x39c]` — and copies out
+    /// every mip of both pyramids right before `cull tree` runs on the GPU.
+    #[cfg(feature = "diagnostics")]
+    fn inspect_tree_hzb(&self, list: &HostList) {
+        use crate::descriptor::View;
+        let (Some(Root::Table(t0)), Some(Root::Table(t1))) = (self.compute.first(), self.compute.get(1)) else {
+            return;
+        };
+        if *t0 == 0 || *t1 == 0 {
+            return;
+        }
+        let key = list.list.as_raw() as usize;
+        let read_u32 = |addr: u64| -> Option<u32> {
+            let mut b = [0u8; 4];
+            crate::host::read_into(addr as *const u8, &mut b).then(|| u32::from_le_bytes(b))
+        };
+        let range_of = |handle: u64| -> Option<(u64, u64)> {
+            let view = crate::descriptor::view(handle)?;
+            match &view {
+                View::Constant(at, len) => Some((*at, u64::from(*len))),
+                v => crate::descriptor::host::buffer_range(v),
+            }
+        };
+        // Watch the real `UsedResource` slots in t0 (16, 25, 86, 89).
+        for k in [16u64, 25, 86, 89] {
+            if let Some((at, len)) = range_of(*t0 + k * 32) {
+                crate::flashrec::watch(key, format!("tree 0.{k} of {len:#x}"), at, len);
+            }
+        }
+        let (Some((base86, len86)), Some((base_jobs, _))) = (range_of(*t0 + 86 * 32), range_of(*t1)) else {
+            return;
+        };
+        let Some(s88) = read_u32(base_jobs) else { return };
+        if u64::from(s88).saturating_add(64) > len86 {
+            return;
+        }
+        let (Some(s32), Some(s33)) = (read_u32(base86 + u64::from(s88)), read_u32(base86 + u64::from(s88) + 4)) else {
+            return;
+        };
+        crate::flashrec::watch(key, format!("tree job86+{s88:#x}"), base86 + u64::from(s88), 64);
+        if u64::from(s32).saturating_add(0x400) <= len86 {
+            crate::flashrec::watch(key, format!("tree view32+{s32:#x}"), base86 + u64::from(s32), 0x400);
+        }
+        if u64::from(s33).saturating_add(0x400) <= len86 {
+            crate::flashrec::watch(key, format!("tree view33+{s33:#x}"), base86 + u64::from(s33), 0x400);
+        }
+        let s8 = read_u32(base86 + u64::from(s33) + 0x39c).unwrap_or(0);
+        let s9 = read_u32(base86 + u64::from(s33) + 0x3a0).unwrap_or(0);
+        let s8_alt = read_u32(base86 + u64::from(s32) + 0x39c).unwrap_or(0);
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
+        let describe = |idx: u32| -> (Option<This>, String) {
+            if idx == 0 {
+                return (None, "zero".into());
+            }
+            let Some(h) = heap.and_then(|hp| hp.handle(idx)) else {
+                return (None, "no-handle".into());
+            };
+            let txt = crate::descriptor::view_text(h);
+            let res = crate::descriptor::view(h).and_then(|v| match v {
+                View::Shader(r, ..) | View::Unordered(r, ..) if crate::resource::buffer_bytes(r as This).is_none() => {
+                    Some(r as This)
+                }
+                View::Placed(_, resource, desc) if resource[0] != 1 => {
+                    crate::resource::texture_at(u64::from(desc[10]) | u64::from(desc[11]) << 32, &resource)
+                }
+                _ => None,
+            });
+            (res, txt)
+        };
+        let (res8, txt8) = describe(s8);
+        let (res9, txt9) = describe(s9);
+        let (_, txt8a) = describe(s8_alt);
+        crate::flashrec::in_list(key, || {
+            format!("hzb_slots s88={s88:#x} s32={s32:#x} s33={s33:#x} s8={s8}({txt8}) s9={s9}({txt9}) s8alt={s8_alt}({txt8a})")
+        });
+        if !crate::flashrec::keeps_pyramid() {
+            return;
+        }
+        // Only copy the main-camera pass (the one that binds `1.4w`).
+        if crate::descriptor::view(*t1 + 4 * 32).is_none() {
+            return;
+        }
+        for (what, res) in [("hzb_s8", res8), ("hzb_s9", res9)] {
+            let Some(resource) = res else { continue };
+            Self::keep_all_mips(list, what, resource);
+        }
+    }
+
+    /// For the frame recording: copies out all mip levels (0..min(mips, 8)) of a
+    /// texture right before `cull tree` samples it.
+    #[cfg(feature = "diagnostics")]
+    fn keep_all_mips(list: &HostList, what: &'static str, resource: This) {
+        let Some(host) = crate::host::host() else { return };
+        let Some(copy) = crate::resource::host_copy(resource) else { return };
+        // SAFETY: a live texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        let levels = u32::from(desc.MipLevels).min(10);
+        if levels == 0 {
+            return;
+        }
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels as usize];
+        let mut total = 0;
+        // SAFETY: outputs for `levels` subresources.
+        unsafe {
+            host.device.GetCopyableFootprints(&desc, 0, levels, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut total));
+        }
+        if total == 0 || total > 16 << 20 {
+            return;
+        }
+        let Some(back) = host.read_back_pooled(total) else { return };
+        let bring = |wanted: u32| {
+            let (texture, before) = list.transition(resource, wanted)?;
+            let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
+            // SAFETY: an open list, a live texture.
+            unsafe { list.list.ResourceBarrier(&[crate::host::transition(texture, state(before), state(wanted))]) };
+            Some(before)
+        };
+        let shaders = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32;
+        let before = bring(D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32).unwrap_or(shaders);
+        let buffer: &ID3D12Resource = &back;
+        for (i, footprint) in footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+            };
+            // SAFETY: an open list, live resources.
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        bring(before);
+        let image = crate::flashrec::Image { what, back, levels: footprints };
+        crate::flashrec::image(list.list.as_raw() as usize, image);
+    }
+
     /// For the frame recording: the buffers a culling dispatch is given.
     #[cfg(feature = "diagnostics")]
     fn culling_watched(&self, list: &HostList, name: &str) {
@@ -5479,7 +5748,10 @@ impl State {
             let slot = group.slot;
             let in_place = if group.has_cbv && tables_on {
                 Some(self.constants_in_place(group, compute))
-            } else if group.has_cbv && cbv_direct() && !crate::port_cbv::on() {
+            } else if group.has_cbv
+                && cbv_direct()
+                && (!crate::port_cbv::on() || victory_shader::emit::raw_views() == 0)
+            {
                 Some(self.constants_direct(group, compute))
             } else {
                 None
@@ -5704,17 +5976,45 @@ impl State {
                 (true, true, false) => self.template_why[2] += 1,
                 _ => {}
             }
-            let Some(first) = host.dynamic(n) else {
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let mut from_slab = false;
+            let first_opt = if victory_shader::emit::nvidia_mode()
+                && self.dyn_slab.0 == heap_ptr
+                && self.dyn_slab.2 >= n
+            {
+                let f = self.dyn_slab.1;
+                self.dyn_slab.1 += n;
+                self.dyn_slab.2 -= n;
+                from_slab = true;
+                Some(f)
+            } else if victory_shader::emit::nvidia_mode() && n < 32 {
+                const SLAB: u32 = 32;
+                if let Some(slab_first) = Self::take_dynamic(host, SLAB) {
+                    self.dynamic.push((heap_ptr, slab_first, SLAB));
+                    if holds && crate::descriptor::host::null_released() {
+                        self.nulled.push((heap_ptr, slab_first, SLAB));
+                    }
+                    self.dyn_slab = (heap_ptr, slab_first + n, SLAB - n);
+                    from_slab = true;
+                    Some(slab_first)
+                } else {
+                    Self::take_dynamic(host, n)
+                }
+            } else {
+                Self::take_dynamic(host, n)
+            };
+            let Some(first) = first_opt else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), part });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
-            if holds && crate::descriptor::host::null_released() {
-                self.nulled.push((std::ptr::from_ref(heap) as usize, first, n));
+            if !from_slab {
+                self.dynamic.push((heap_ptr, first, n));
+                if holds && crate::descriptor::host::null_released() {
+                    self.nulled.push((heap_ptr, first, n));
+                }
             }
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
@@ -6312,8 +6612,22 @@ impl State {
                 );
             });
         }
+        // Optional direct indirect execution (`VICTORY_INDIRECT_CLAMP=0` or `auto`
+        // after startup): skips clamp compute passes and scratch UAV barriers when
+        // `split == 1` and arguments are 4-byte aligned within `args`.
+        let direct = if split == 1 && indirect_clamp_skip() && arguments % 4 == 0 && args.left(arguments) >= len {
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            list.keep(&args.buffer);
+            self.window = None;
+            Some((args.buffer.clone(), args.offset(arguments)))
+        } else {
+            None
+        };
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if split == 1 && batches() > 0 && max == 1 && count.is_none() {
+        let batch = if direct.is_none() && split == 1 && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -6329,7 +6643,8 @@ impl State {
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
         let offset = args.offset(arguments);
-        let windowed = windows()
+        let windowed = direct.is_none()
+            && windows()
             && split == 1
             && kind != DISPATCH
             && max == 1
@@ -6351,7 +6666,7 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
-        let (bounded, at) = match batch.or(hit) {
+        let (bounded, at) = match direct.or(batch).or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
@@ -7185,7 +7500,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
             if STORES.get() || !write_skip() {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

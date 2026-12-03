@@ -1295,6 +1295,13 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
 
     float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    // Out of doors (open sky seen in the frame), any froxel column that sees
+    // sky behind trees/foliage is open air, not a dark indoor room: do not let
+    // shadowed tree silhouettes drag `place_title` down and clamp sky froxels
+    // into 32x16 rectangular blocks.
+    if (local_sky > 0.0 && gs_alpha_sky > 0.0) {
+        place_title = max(place_title, title_light() * saturate(local_sky * 2.0) * gs_alpha_sky);
+    }
     float lit = sky_lit_of(place_title);
     float view_open = max(lit * gs_alpha_sky, lit * outdoors_of(place_title));
     if (view_open >= 1.0) return;
@@ -1306,15 +1313,18 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float3 est = lerp(cells[CELLS].rgb, seen_there, far);
     float est_luma = dot(est, LUMA);
     float cap = most * max(est_luma, place_title);
-    float open = max(view_open, local_sky * far);
+    float sky_open = local_sky * max(far, gs_alpha_sky);
+    float open = max(view_open, sky_open);
     float top = lerp(cap, max(has, cap), open);
     if (has > top) {
         float scale = top / max(has, 1e-6);
         float3 clamped = c * scale;
         // When heavily clamped (sky miss indoors), shift the sky's blue/red
-        // tint toward the room's own ambient hue.
+        // tint toward the room's own ambient hue without ever brightening past
+        // the clamped luminance (`energy(c)` exceeds `LUMA` on saturated sky).
         if (est_luma > 1e-5) {
-            float3 room_tint = est * (top / est_luma);
+            float target_luma = min(top, dot(clamped, LUMA));
+            float3 room_tint = est * (target_luma / est_luma);
             clamped = lerp(clamped, room_tint, saturate(1.0 - scale));
         }
         alpha_light[at] = clamped;
@@ -1332,6 +1342,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     int2 p = int2(at.xy);
     float3 c;
     float3 n = normal_at(p, size, c);
+    if (c.z > 900.0) return;
     float noise = noise_at(p);
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     if (constant > 0.0) {
@@ -1505,6 +1516,10 @@ void sky_local(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float4 raw_here = sky[LOCAL_RAW + at.y * PX + at.x];
     float ref_z = raw_here.y > 0.0 ? raw_here.z : seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size).z;
+    if (raw_here.y <= 0.0 && ref_z > 900.0) {
+        sky[LOCAL_AT + at.y * PX + at.x] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
     float local_sum = 0.0, local_w = 0.0;
     for (int dy = -4; dy <= 4; dy += 2) {
         for (int dx = -4; dx <= 4; dx += 2) {
@@ -1558,19 +1573,23 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
         sky[at.y * PX + at.x] = float4(open / whole - share * (toward / whole), share);
         float4 raw_here = sky[LOCAL_RAW + at.y * PX + at.x];
         float ref_z = raw_here.y > 0.0 ? raw_here.z : p.z;
-        float local_sum = 0.0, local_w = 0.0;
-        for (int dy = -4; dy <= 4; dy += 2) {
-            for (int dx = -4; dx <= 4; dx += 2) {
-                int2 nb = clamp(int2(at.xy) + int2(dx, dy), int2(0, 0), int2(PX, PY) - 1);
-                float4 s = sky[LOCAL_RAW + uint(nb.y * PX + nb.x)];
-                if (s.y <= 0.0) continue;
-                float dz = abs(s.z - ref_z) / max(ref_z, 0.1);
-                float w = s.y / (0.15 + dz);
-                local_sum += w * s.x;
-                local_w += w;
+        if (raw_here.y <= 0.0 && ref_z > 900.0) {
+            sky[LOCAL_AT + at.y * PX + at.x] = float4(0.0, 0.0, 0.0, 0.0);
+        } else {
+            float local_sum = 0.0, local_w = 0.0;
+            for (int dy = -4; dy <= 4; dy += 2) {
+                for (int dx = -4; dx <= 4; dx += 2) {
+                    int2 nb = clamp(int2(at.xy) + int2(dx, dy), int2(0, 0), int2(PX, PY) - 1);
+                    float4 s = sky[LOCAL_RAW + uint(nb.y * PX + nb.x)];
+                    if (s.y <= 0.0) continue;
+                    float dz = abs(s.z - ref_z) / max(ref_z, 0.1);
+                    float w = s.y / (0.15 + dz);
+                    local_sum += w * s.x;
+                    local_w += w;
+                }
             }
+            sky[LOCAL_AT + at.y * PX + at.x] = local_w > 0.0 ? float4(local_sum / local_w, 1.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
         }
-        sky[LOCAL_AT + at.y * PX + at.x] = local_w > 0.0 ? float4(local_sum / local_w, 1.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
     }
     // Group (0, 0) computes the 8 elevation bands (and sky probe if `fresh > 0`)
     // in parallel across its 64 threads (uniform control flow for the group).
@@ -3179,6 +3198,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     s.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
                     s.SetComputeRootDescriptorTable(7, probe);
                     dispatch(&pass.probe, 1, 1, 1);
+                    PROBE_SAMPLED.store(true, Ordering::Relaxed);
                 }
                 if raymiss > 0.0
                     && GATHERED.load(Ordering::Relaxed)
@@ -3444,7 +3464,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     bind_main();
                     dispatch(&pass.sky_bands, 1, 1, 1);
                     dispatch(&pass.sky_local, px, py, pz);
-                    if reflect_skylit {
+                    if reflect_skylit && !PROBE_SAMPLED.swap(false, Ordering::Relaxed) {
                         dispatch(&pass.probe, 1, 1, 1);
                     }
                     SKY_READY.store(true, Ordering::Relaxed);
@@ -3473,6 +3493,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 /// start, and for a picture of what size: the reflections' stand-in reads
 /// them and the cells' places.
 static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROBE_SAMPLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GATHERED_SIZE: Mutex<[u32; 2]> = Mutex::new([0; 2]);
 /// Whether `sky_share` has run (during opaque reflections' resolve) and
 /// populated `skies` and `stats[PROBE_AT]` for glass/water reflections.

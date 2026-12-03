@@ -37,6 +37,14 @@
     scripts\bench.ps1 -Exe C:\Games\GTA6\game_scarlett_master.exe -Config C:\path\to\spots.toml -Build diag -Recomp 2
 
 .EXAMPLE
+    # List detected GPUs:
+    scripts\bench.ps1 -ListGpus
+
+.EXAMPLE
+    # Run benchmark on a specific GPU (name substring or DXGI index) with per-shader GPU timing:
+    scripts\bench.ps1 -Exe C:\Games\GTA6\game_scarlett_master.exe -Gpu nvidia -GpuTiming
+
+.EXAMPLE
     # Parse the latest log without running the game:
     scripts\bench.ps1 -ParseLog
 #>
@@ -48,6 +56,11 @@ param(
     [string]$LogPath,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [string]$Recomp = '2',
+    [Alias('Adapter')][string]$Gpu,
+    [switch]$ListGpus,
+    [switch]$GpuTiming,
+    [switch]$Nvidia,
+    [switch]$NoNvidia,
     [switch]$RayTracing,
     [switch]$Safe,
     [hashtable]$More = @{}
@@ -141,6 +154,30 @@ function Parse-BenchLog {
     $rows | Format-Table -AutoSize
 }
 
+if ($ListGpus) {
+    $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+    if ($gpus.Count -eq 0) {
+        Write-Host "No GPUs reported by Win32_VideoController." -ForegroundColor Yellow
+    } else {
+        Write-Host "Detected GPUs (pass a name substring like 'nvidia', '4070', 'amd', '9070', or a DXGI index to -Gpu):" -ForegroundColor Cyan
+        $i = 0
+        $rows = foreach ($g in $gpus) {
+            $vendor = if ($g.PNPDeviceID -match 'VEN_10DE') { 'NVIDIA' }
+                      elseif ($g.PNPDeviceID -match 'VEN_1002') { 'AMD' }
+                      elseif ($g.PNPDeviceID -match 'VEN_8086') { 'Intel' }
+                      else { 'Other' }
+            [PSCustomObject]@{
+                Index  = $i++
+                Vendor = $vendor
+                Name   = $g.Name
+                Driver = $g.DriverVersion
+            }
+        }
+        $rows | Format-Table -AutoSize
+    }
+    exit 0
+}
+
 if ($ParseLog -or $LogPath) {
     if (-not $LogPath) {
         $latest = Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue |
@@ -192,6 +229,16 @@ if ($Bookmark) {
     }
 }
 
+if ($GpuTiming) {
+    if ($Build -ne 'diag') {
+        Write-Host "Note: -GpuTiming requires the 'diag' build; switching -Build to diag." -ForegroundColor Yellow
+        $Build = 'diag'
+    }
+    $envOverrides['VICTORY_GPU_TIMING'] = '1'
+    $envOverrides['VICTORY_D3D12_DRED'] = '1'
+    Write-Host "GPU timing enabled (VICTORY_GPU_TIMING=1, VICTORY_D3D12_DRED=1): per-shader & per-list card times will be logged." -ForegroundColor Cyan
+}
+
 $playArgs = @{
     Exe       = $Exe
     Build     = $Build
@@ -201,8 +248,38 @@ $playArgs = @{
 }
 if ($RayTracing) { $playArgs['RayTracing'] = $true }
 if ($Safe) { $playArgs['Safe'] = $true }
+if ($Nvidia) { $playArgs['Nvidia'] = $true }
+if ($NoNvidia) { $playArgs['NoNvidia'] = $true }
 
-& $playScript @playArgs
+$prevAdapter = $env:VICTORY_D3D12_ADAPTER
+$hadPrevAdapter = Test-Path Env:VICTORY_D3D12_ADAPTER
+if ($Gpu) {
+    $want = $Gpu.Trim()
+    # Model numbers like '4070' or '9070' are all-digits, which older builds parse as a DXGI index.
+    # Resolve any non-index filter (or numeric value >= 16) to the matched adapter's full name.
+    $isSmallIndex = ($want -match '^\d+$') -and ([uint64]$want -lt 16)
+    if (-not $isSmallIndex) {
+        $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+        $hit = $gpus | Where-Object { $_.Name -like "*$want*" } | Select-Object -First 1
+        if ($hit) {
+            $want = $hit.Name
+        }
+    }
+    $env:VICTORY_D3D12_ADAPTER = $want
+    Write-Host "Selected GPU: VICTORY_D3D12_ADAPTER=$($env:VICTORY_D3D12_ADAPTER)" -ForegroundColor Cyan
+}
+
+try {
+    & $playScript @playArgs
+} finally {
+    if ($Gpu) {
+        if ($hadPrevAdapter) {
+            $env:VICTORY_D3D12_ADAPTER = $prevAdapter
+        } else {
+            Remove-Item Env:VICTORY_D3D12_ADAPTER -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 if (-not $Bookmark) {
     $after = Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue |

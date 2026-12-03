@@ -302,7 +302,18 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+const IDLE_MOST: (usize, u64) = (384, 256 << 20);
+
+/// Drops idle pooled host lists under memory/commit pressure (`crate::commit::valve`).
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let dropped = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.1 = 0;
+        std::mem::take(&mut idle.0)
+    };
+    drop(dropped);
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -336,20 +347,35 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let lag = crate::host::bury_lag() > 0;
     if !pools() {
+        if lag {
+            for Detached(taken) in lists {
+                let Taken { host, _uploads, _state } = *taken;
+                crate::host::retire((_uploads, _state));
+                drop(host);
+            }
+        }
         return;
     }
     for (i, Detached(taken)) in lists.into_iter().enumerate() {
         let Taken { host, _uploads, _state } = *taken;
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
+        // The descriptor slots and the upload memory its commands named:
+        // defer drop through `retire` when `bury_lag` is non-zero so the
+        // `HostList` and its `ID3D12CommandAllocator` recycle immediately on
+        // GPU fence completion without keeping hundreds of allocators pinned.
+        if lag {
+            crate::host::retire((_uploads, _state));
+        } else {
+            drop(_state);
+            drop(_uploads);
+        }
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes (or retires), its allocator stays.
+        host.reset_for_pool();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
@@ -496,16 +522,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it. Leave `host` as `None` so idle
+        // title lists and thin `Recording` backs do not hoard command
+        // allocators; `reset()` acquires one lazily from `IDLE`.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.host.take() else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -568,17 +590,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it. Leave `host` as `None` so idle
+        // lists do not hoard command allocators; `reset()` acquires lazily.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.take() else {
                 continue;
             };
             let uploads =
@@ -675,10 +692,21 @@ fn new_list(
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
 }
 
+/// A list with no host list yet (`thin` backing lists acquire theirs lazily on
+/// `reset()`).
+#[cfg(windows)]
+fn boxed_lazy(kind: u32) -> Box<List> {
+    boxed_inner(kind, std::ptr::null(), false, false)
+}
+
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    boxed_inner(kind, pipeline, thin, !thin)
+}
+
+fn boxed_inner(kind: u32, pipeline: This, thin: bool, with_host: bool) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = (thin, with_host);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -699,7 +727,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| with_host).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -771,16 +799,24 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
-    {
+    let acquired_fresh = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
-    }
+        if list.host.is_none() {
+            list.host = fresh_list();
+            true
+        } else {
+            false
+        }
+    };
     #[cfg(windows)]
     with_state(this, |host, state| {
-        host.reset();
+        if !acquired_fresh {
+            host.reset();
+        }
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
@@ -2450,6 +2486,29 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             with_state(this, |_, state| state.synced());
         } else {
             with_state(this, |_, state| state.waited_without_parser());
+        }
+        // Bindless-only textures (e.g. the 512x512 GPU HZB pyramid written via
+        // UAV and then sampled only through the descriptor heap by compute
+        // culling) never hit `draw.rs::readable()`. Transition any plain host
+        // texture out of UNORDERED_ACCESS when the title's barrier asks for a
+        // shader-resource read layout so it does not stay stuck in UAV state
+        // across ExecuteCommandLists.
+        if let Some(items) = items.as_deref() {
+            const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
+            for item in items {
+                if let groups::Item::Texture(tb) = item
+                    && tb.scopes.access_before & groups::access::UNORDERED_ACCESS != 0
+                    && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
+                    && (tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
+                        || matches!(tb.layout_after, 0 | 2 | 5 | 17 | 20 | 23 | 26))
+                    && !tb.resource.is_null()
+                    && crate::resource::is_resource(tb.resource)
+                    && crate::resource::made_copy(tb.resource).is_some()
+                    && crate::resource::twin(tb.resource).is_none()
+                {
+                    ensure_state(list, tb.resource, SHADER_READ);
+                }
+            }
         }
         if groups::on() && precise(list, count, items.as_deref()) {
             return;

@@ -2916,24 +2916,45 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// Maximum dynamic slots permitted on a host view heap capped at
+/// [`PORTABLE_VIEWS`] (`1_000_000`, e.g. NVIDIA where `null == 999_999`):
+/// `524,288` leaves nearly half the heap for direct title slots.
+const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
+
+/// Default dynamic slots on a [`PORTABLE_VIEWS`]-capped host heap (NVIDIA)
+/// without `VICTORY_DYNAMIC_SLOTS`: `393,216` (`1.5 * DYNAMIC`), leaving
+/// `606,783` direct title slots. `DYNAMIC >> 1` (`131,072`) and even `DYNAMIC`
+/// (`262,144`) ran out mid-frame on NVIDIA when 2-3 frames were in flight,
+/// dropping hundreds of draws/frame (flashing geometry + late-list stalls).
+const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
-/// sets the most). 2^18 ran out in the title's bigger places (session
-/// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
-/// refused, with 2,639 indirect draws and dispatches).
+/// sets the most). On a [`PORTABLE_VIEWS`]-capped host (NVIDIA), defaults to
+/// [`PORTABLE_DYNAMIC_DEFAULT`] (`393,216`) and honours `VICTORY_DYNAMIC_SLOTS`
+/// up to [`PORTABLE_DYNAMIC_CAP`] (`524,288`).
+fn dynamic_slots_for(count: u32, null: u32, asked: Option<u32>, _nvidia_mode: bool) -> u32 {
+    if null < PORTABLE_VIEWS {
+        let ceiling = PORTABLE_DYNAMIC_CAP.min(null.saturating_sub(1));
+        let floor = DYNAMIC.min(ceiling);
+        return match asked {
+            Some(n) => n.clamp(floor, ceiling),
+            None => PORTABLE_DYNAMIC_DEFAULT.min(ceiling).max(floor),
+        };
+    }
+    let most = asked.unwrap_or(DYNAMIC << 2);
+    null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
-    if null < PORTABLE_VIEWS {
-        return DYNAMIC;
-    }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    dynamic_slots_for(count, null, asked, victory_shader::emit::nvidia_mode())
 }
 
 impl Drop for HostHeap {
@@ -3338,23 +3359,7 @@ impl HostHeap {
         // n - 1 so contiguous runs crossing the cursor are not missed).
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { find_free_run(&taken[..end], cursor, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -6126,13 +6131,26 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) && !another {
+                    // A slot read through a descriptor table (`tabled_lately`)
+                    // will be remade immediately at `for_draw = true` before the
+                    // next draw uses it; never overwrite its live GPU descriptor
+                    // with NULL/neutral on a CPU store while in-flight GPU work
+                    // (e.g. HZB occlusion culling on R32_FLOAT slots 341409/341413)
+                    // may still be sampling it!
+                    let tabled_keep = is_texture_view(&view)
+                        && self.tabled_lately(index, crate::frame::current())
+                        && self
+                            .kept
+                            .get(index as usize)
+                            .is_some_and(|p| !p.load(std::sync::atomic::Ordering::Acquire).is_null());
                     // The same texture moved: kept, room or not, while its
                     // copy stays as it is ([`keep_moved`]).
-                    let kept = match kin {
-                        Kin::Moved if keep_moved() => self.keep_safely(index, (shown, &old), (key, &view), handle),
-                        Kin::Other => self.keep_other(index, (shown, &old), (key, &view), handle) || keeps_shown(kin),
-                        _ => keeps_shown(kin),
-                    };
+                    let kept = tabled_keep
+                        || match kin {
+                            Kin::Moved if keep_moved() => self.keep_safely(index, (shown, &old), (key, &view), handle),
+                            Kin::Other => self.keep_other(index, (shown, &old), (key, &view), handle) || keeps_shown(kin),
+                            _ => keeps_shown(kin),
+                        };
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -11278,4 +11296,83 @@ fn bump(counter: &std::sync::atomic::AtomicU64, which: usize) {
         }
         b.set(all);
     });
+}
+
+/// Finds the first contiguous run of `n` `false` entries in `taken`, searching
+/// `[cursor, len)` and then `[0, (cursor + n - 1).min(len))` without wrapping a
+/// single run past `len`. Skips 8-byte all-`true` words in one comparison so
+/// fragmented 393K-slot NVIDIA heaps scan ~8-12x faster than byte-by-byte.
+fn find_free_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
+    fn scan_slice(slice: &[bool], n: usize) -> Option<usize> {
+        let len = slice.len();
+        if n == 0 || len < n {
+            return None;
+        }
+        // SAFETY: `bool` has size 1, alignment 1, and representation `0` or `1`.
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), len) };
+        const ALL_TAKEN: u64 = 0x0101_0101_0101_0101;
+        let mut i = 0usize;
+        let mut run = 0usize;
+        while i < len {
+            if run == 0 && i + 8 <= len {
+                let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+                if word == ALL_TAKEN {
+                    i += 8;
+                    continue;
+                }
+            }
+            if bytes[i] == 0 {
+                run += 1;
+                if run == n {
+                    return Some(i + 1 - n);
+                }
+            } else {
+                run = 0;
+            }
+            i += 1;
+        }
+        None
+    }
+    let end = taken.len();
+    if n == 0 || n > end {
+        return None;
+    }
+    let cursor = cursor.min(end);
+    if let Some(off) = scan_slice(&taken[cursor..end], n) {
+        return Some(cursor + off);
+    }
+    let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
+    scan_slice(&taken[..second_end], n)
+}
+
+#[cfg(test)]
+#[test]
+fn portable_view_heaps_reserve_enough_dynamic_slots_for_nvidia() {
+    let null = PORTABLE_VIEWS - 1;
+    assert_eq!(dynamic_slots_for(1_500_000, null, None, false), PORTABLE_DYNAMIC_DEFAULT);
+    assert_eq!(dynamic_slots_for(1_500_000, null, None, true), PORTABLE_DYNAMIC_DEFAULT);
+    assert_eq!(dynamic_slots_for(1_500_000, null, Some(400_000), true), 400_000);
+    assert_eq!(dynamic_slots_for(1_500_000, null, Some(900_000), true), PORTABLE_DYNAMIC_CAP);
+    // Uncapped AMD heap still scales up to 4x DYNAMIC.
+    assert_eq!(dynamic_slots_for(1_000_000, UNCAPPED_VIEWS - 1, None, false), DYNAMIC << 2);
+}
+
+#[cfg(test)]
+#[test]
+fn find_free_run_matches_linear_scan_with_word_skip_and_wraparound() {
+    let mut taken = vec![true; 64];
+    // Free run crossing cursor=5 without wrapping end.
+    taken[3..8].fill(false);
+    assert_eq!(find_free_run(&taken, 5, 5), Some(3));
+    assert_eq!(find_free_run(&taken, 5, 6), None);
+    // Free run near end after multiple all-true 8-byte words.
+    taken[57..62].fill(false);
+    assert_eq!(find_free_run(&taken, 10, 5), Some(57));
+    // Must not wrap a single run across index 63 -> 0.
+    taken.fill(true);
+    taken[61..64].fill(false);
+    taken[0..3].fill(false);
+    assert_eq!(find_free_run(&taken, 32, 4), None);
+    assert_eq!(find_free_run(&taken, 32, 3), Some(61));
+    assert_eq!(find_free_run(&taken, 62, 3), Some(0));
 }

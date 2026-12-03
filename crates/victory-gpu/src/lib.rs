@@ -47,6 +47,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+pub mod dlss;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
@@ -184,6 +186,8 @@ pub use soft::{
 /// diagnostics builds: `late`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use late::landed as title_memory_landed;
+#[cfg(windows)]
+pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 #[cfg(windows)]
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]

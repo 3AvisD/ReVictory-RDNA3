@@ -100,6 +100,24 @@ fn merge_scopes(
     })
 }
 
+/// Whether an enhanced global barrier `s` already synchronizes all GPU stages
+/// (including shading, indirect argument fetch, and copy) with explicit UAV
+/// cache flush/invalidate, making any adjacent legacy `UAV` barrier redundant.
+fn global_covers_uav(s: crate::list::groups::Scopes) -> bool {
+    use crate::list::groups::{access, sync};
+    let uav_before = (s.access_before & access::UNORDERED_ACCESS) != 0;
+    let uav_after = (s.access_after & access::UNORDERED_ACCESS) != 0;
+    uav_before && uav_after && s.sync_before == sync::ALL && s.sync_after == sync::ALL
+}
+
+/// Removes legacy UAV barriers from `held` that are already covered by an
+/// enhanced global barrier, returning how many were dropped.
+fn strip_uavs(held: &mut Vec<D3D12_RESOURCE_BARRIER>) -> u64 {
+    let before = held.len();
+    held.retain(|b| b.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV);
+    (before - held.len()) as u64
+}
+
 /// Whether `b` is a UAV barrier already covered by an existing UAV barrier in
 /// `held` (either a null full UAV barrier or one naming the same resource).
 fn uav_covered(held: &[D3D12_RESOURCE_BARRIER], b: &D3D12_RESOURCE_BARRIER) -> bool {
@@ -167,11 +185,15 @@ impl Rec {
         }
         let more = more();
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let global_uav = held.1.is_some_and(global_covers_uav);
         if barriers.len() <= 64 {
             let mut keep = 0u64;
             let mut folded = 0u64;
             for (i, b) in barriers.iter().enumerate() {
-                if uav_covered(&held.0, b) || (more && fold(&mut held.0, b)) {
+                if (global_uav && b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+                    || uav_covered(&held.0, b)
+                    || (more && fold(&mut held.0, b))
+                {
                     folded += 1;
                 } else {
                     keep |= 1u64 << i;
@@ -203,7 +225,11 @@ impl Rec {
         } else {
             let mut rest: Vec<&D3D12_RESOURCE_BARRIER> = barriers.iter().collect();
             let before = rest.len();
-            rest.retain(|b| !uav_covered(&held.0, b) && !(more && fold(&mut held.0, b)));
+            rest.retain(|b| {
+                !(global_uav && b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+                    && !uav_covered(&held.0, b)
+                    && !(more && fold(&mut held.0, b))
+            });
             STATS[2].fetch_add((before - rest.len()) as u64, Relaxed);
             // A resource whose state changes again: what is held goes first, so
             // that no call holds two changes of one resource.
@@ -300,6 +326,12 @@ impl Rec {
                     }
                 }
                 None => held.1 = Some(scopes),
+            }
+            if held.1.is_some_and(global_covers_uav) && !held.0.is_empty() {
+                let dropped = strip_uavs(&mut held.0);
+                if dropped > 0 {
+                    STATS[2].fetch_add(dropped, Relaxed);
+                }
             }
             self.any.store(true, Relaxed);
             return true;
@@ -592,5 +624,43 @@ mod tests {
             list.list.barriers(&[change(&a, srv, common), change(&b, dest, common)]);
         }
         list.close();
+    }
+
+    #[test]
+    fn uav_barrier_is_covered_by_held_global_barrier() {
+        use crate::list::groups::{Scopes, access, sync};
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        let full = Scopes {
+            sync_before: sync::ALL,
+            sync_after: sync::ALL,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::UNORDERED_ACCESS,
+        };
+        assert!(global_covers_uav(full));
+        let shading_only = Scopes {
+            sync_before: sync::ALL_SHADING,
+            sync_after: sync::ALL_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::UNORDERED_ACCESS,
+        };
+        assert!(!global_covers_uav(shading_only));
+        let partial = Scopes {
+            sync_before: sync::COPY,
+            sync_after: sync::ALL_SHADING,
+            access_before: access::COPY_DEST,
+            access_after: access::SHADER_RESOURCE,
+        };
+        assert!(!global_covers_uav(partial));
+        let mut held = vec![uav];
+        assert_eq!(strip_uavs(&mut held), 1);
+        assert!(held.is_empty());
     }
 }

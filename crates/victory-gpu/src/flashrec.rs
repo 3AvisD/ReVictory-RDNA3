@@ -642,14 +642,27 @@ fn images(went: &[Went]) -> (Vec<f32>, String) {
             let half = found.len() / 2;
             let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
             let zeros = found[..half].iter().filter(|&&v| v == 0.0).count();
+            let (mut lsum, mut rsum, mut lzero, mut rzero) = (0.0f64, 0.0f64, 0usize, 0usize);
+            for (idx, &v) in found[..half].iter().enumerate() {
+                if (idx % HZB.0) < HZB.0 / 2 {
+                    lsum += f64::from(v);
+                    lzero += usize::from(v == 0.0);
+                } else {
+                    rsum += f64::from(v);
+                    rzero += usize::from(v == 0.0);
+                }
+            }
+            let side = (half / 2).max(1) as f64;
             let _ = writeln!(
                 text,
-                "{what} {}x{} format {}: least {} mean {}, most {} mean {}, {zeros} of {half} parts with a zero",
+                "{what} {}x{} format {}: least {} mean {} (L {:.4}/{lzero}z R {:.4}/{rzero}z), most {} mean {}, {zeros} of {half} parts with a zero",
                 f.Width,
                 f.Height,
                 f.Format.0,
                 found[..half].iter().copied().fold(f32::INFINITY, f32::min),
                 mean(&found[..half]),
+                lsum / side,
+                rsum / side,
                 found[half..].iter().copied().fold(f32::NEG_INFINITY, f32::max),
                 mean(&found[half..]),
             );

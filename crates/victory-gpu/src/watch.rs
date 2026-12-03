@@ -6076,6 +6076,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         note_global_our_write();
     }
     gpu_only_freed(at, len);
+    crate::shadow::gpu_readonly_freed(at, len);
     // Title memory in place there (`crate::inplace`): let go first, so the
     // heap on its pages does not refuse the call. (Asked of Windows only
     // with something in place.)

@@ -188,6 +188,9 @@ pub fn short_target(target: &str) -> &str {
     if target == "victory_gpu::framegen" || target.starts_with("victory_gpu::framegen::") {
         return "fg";
     }
+    if target == "victory_gpu::dlss" || target.starts_with("victory_gpu::dlss::") {
+        return "dlss";
+    }
     if target == "victory_gpu::overlay" || target.starts_with("victory_gpu::overlay::") {
         return "ui";
     }

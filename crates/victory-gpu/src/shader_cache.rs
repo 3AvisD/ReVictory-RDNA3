@@ -59,6 +59,8 @@ fn refresh_in_runs() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -160,10 +162,33 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_QUAD_GUARD=");
             bytes.extend_from_slice(mode.as_bytes());
         }
+        // Per-instruction fast-math flags and Wave32 relaxation: only appended
+        // when non-default so default cache keys stay unchanged and non-default
+        // builds never collide with default entries.
+        let fm = victory_shader::emit::fast_math();
+        if fm != 0 {
+            bytes.extend_from_slice(b"VICTORY_FAST_MATH=");
+            bytes.push(fm);
+        }
+        if victory_shader::emit::wave32_relax() {
+            bytes.extend_from_slice(b"VICTORY_WAVE32_RELAX=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    // Device-dependent effective switches hashed dynamically after host probe
+    // so `VICTORY_NVIDIA` and `Native16BitShaderOpsSupported` never cause
+    // cache collisions between AMD and NVIDIA adapters.
+    if victory_shader::emit::native_fp16() {
+        hash.update(b"VICTORY_NATIVE_FP16=1");
+    }
+    if !victory_shader::emit::mesh_split_on() {
+        hash.update(b"VICTORY_MESH_SPLIT=0");
+    }
+    if victory_shader::emit::nvidia_mode() {
+        hash.update(b"VICTORY_NVIDIA=4");
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }

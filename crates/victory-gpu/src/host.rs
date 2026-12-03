@@ -59,7 +59,7 @@ pub(crate) struct Host {
     presenter: Mutex<Option<Presenter>>,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
-    adapter: Option<IDXGIAdapter3>,
+    pub(crate) adapter: Option<IDXGIAdapter3>,
     /// Shader-visible heaps of one slot, bound where a list sets no view or
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -688,6 +688,9 @@ fn sweep() {
     crate::commit::valve(|| {
         trim_spare_chunks();
         trim_batch_buffers();
+        crate::list::trim_idle();
+        crate::shadow::trim_snapshot_pool();
+        crate::shadow::trim_mapped_card_pool();
         preludes::trim(FINISHED.load(Ordering::Acquire));
     });
     let memory = host().and_then(|h| {
@@ -845,7 +848,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-fn bury_lag() -> u64 {
+pub(crate) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
@@ -1215,7 +1218,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
@@ -1331,13 +1333,33 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        let detected_nvidia = victory_shader::emit::host::is_nvidia(&device);
+        victory_shader::emit::set_host_nvidia(detected_nvidia);
+        let fp16_ok = victory_shader::emit::host::native_fp16_supported(&device);
+        victory_shader::emit::set_host_native_fp16(fp16_ok);
+        let nv_mode = victory_shader::emit::nvidia_mode();
+        crate::pipeline::samplers::prime(&device);
+        if detected_nvidia || nv_mode {
+            tracing::info!(
+                detected_nvidia,
+                nvidia_mode = nv_mode,
+                native_fp16 = fp16_ok,
+                mesh_split = victory_shader::emit::mesh_split_on(),
+                "NVIDIA compatibility mode (VICTORY_NVIDIA)"
+            );
+        } else if !fp16_ok {
+            tracing::info!(native_fp16 = false, "host GPU lacks SM 6.2 native 16-bit shader ops; disabling VICTORY_NATIVE_FP16");
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        let queue: ID3D12CommandQueue = match crate::dlss::init_for_device(&device) {
+            Some(q) => q,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -1360,11 +1382,13 @@ fn create() -> windows::core::Result<Host> {
         if let Some(adapter) = adapter.as_ref() {
             if let Ok(desc) = adapter.GetDesc1() {
                 let name = String::from_utf16_lossy(&desc.Description);
+                let vram_mb = (desc.DedicatedVideoMemory as u64) >> 20;
+                DEDICATED_VRAM_MB.store(vram_mb, Ordering::Relaxed);
                 tracing::info!(
                     adapter = name.trim_end_matches('\0'),
                     vendor = format_args!("{:#06x}", desc.VendorId),
                     device = format_args!("{:#06x}", desc.DeviceId),
-                    vram_mb = desc.DedicatedVideoMemory >> 20,
+                    vram_mb,
                     "host D3D12 adapter"
                 );
             }
@@ -1404,6 +1428,14 @@ fn create() -> windows::core::Result<Host> {
             fallback_sampler: OnceLock::new(),
         })
     }
+}
+
+/// Dedicated VRAM reported by the host D3D12 adapter, in MiB (0: unknown).
+static DEDICATED_VRAM_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Dedicated VRAM reported by the host D3D12 adapter, in MiB (0: unknown).
+pub(crate) fn dedicated_vram_mb() -> u64 {
+    DEDICATED_VRAM_MB.load(Ordering::Relaxed)
 }
 
 impl Host {
@@ -2503,9 +2535,9 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
-const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST: u64 = 64 << 20;
 /// The same with [`keep_freed`].
-const SPARE_KEPT: u64 = 1 << 30;
+const SPARE_KEPT: u64 = 128 << 20;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2652,33 +2684,45 @@ fn trim_spare_chunks() {
 /// resident, mapped D3D12 resource without `CreateCommittedResource` or
 /// `MakeResident` stalls.
 static SHARED_RESIDENT_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+const SHARED_SPARE_MIN_BUCKET: u64 = 64 << 10;
 const SHARED_SPARE_MAX_ONE: u64 = 8 << 20;
-const SHARED_SPARE_MOST: u64 = 96 << 20;
+const SHARED_SPARE_MOST: u64 = 128 << 20;
+
+fn shared_bucket(size: u64) -> u64 {
+    if size > 0 && size <= SHARED_SPARE_MAX_ONE {
+        size.max(SHARED_SPARE_MIN_BUCKET).next_power_of_two()
+    } else {
+        size
+    }
+}
 
 /// Takes an already-resident shared buffer of `size` bytes from
 /// [`SHARED_RESIDENT_SPARE`], or creates a new one via [`Host::shared_buffer`].
-/// When `zero` is true and a recycled buffer is returned, its `size` bytes are
-/// cleared to match a freshly committed OS buffer.
+/// Sizes up to [`SHARED_SPARE_MAX_ONE`] are rounded to power-of-two buckets
+/// (`>= 64 KiB`) so arbitrary window sizes reuse resident buffers without
+/// `MakeResident` stalls.
 pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
-    if size <= SHARED_SPARE_MAX_ONE
-        && let Some(chunk) = SHARED_RESIDENT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+    let alloc = shared_bucket(size);
+    if alloc <= SHARED_SPARE_MAX_ONE
+        && let Some(chunk) = SHARED_RESIDENT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(alloc)
     {
         let data = chunk.data as *mut u8;
         if zero && size > 0 {
-            // SAFETY: persistent mapping of `size` bytes owned exclusively here.
+            // SAFETY: persistent mapping of `alloc >= size` bytes owned exclusively here.
             unsafe { std::ptr::write_bytes(data, 0, size as usize) };
         }
         return Some((chunk.buffer, data));
     }
-    host.shared_buffer(size)
+    host.shared_buffer(alloc)
 }
 
 /// Returns a retired, unreferenced resident shared buffer (`size` bytes) to
 /// [`SHARED_RESIDENT_SPARE`] for reuse unless memory is pressured or the pool
 /// is full.
 pub(crate) fn give_shared_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
-    if size == 0
-        || size > SHARED_SPARE_MAX_ONE
+    let alloc = shared_bucket(size);
+    if alloc == 0
+        || alloc > SHARED_SPARE_MAX_ONE
         || crate::residency::limited_host_ram()
         || crate::commit::low()
     {
@@ -2688,7 +2732,7 @@ pub(crate) fn give_shared_buffer(buffer: ID3D12Resource, data: *mut u8, size: u6
     let back = SHARED_RESIDENT_SPARE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .give(chunk, size, SHARED_SPARE_MOST);
+        .give(chunk, alloc, SHARED_SPARE_MOST);
     drop(back);
 }
 
@@ -4362,13 +4406,14 @@ pub(crate) fn settle_for_fence() {
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
+/// a queue does for the lists it ran (`crate::list::recycle`). Allocators
+/// recycle immediately once their GPU fence has completed; COM/upload
+/// references still respect [`bury_lag`] via [`retire`].
 fn land() {
     let began = std::time::Instant::now();
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
-        line.landed.drain(..n).collect()
+        line.landed.drain(..).collect()
     };
     let lists = landed.iter().map(|(lists, _)| lists.len() as u64).sum::<u64>();
     for (lists, order) in landed {
@@ -5826,16 +5871,29 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote, first — targeted to
+                    // the compared buffers instead of a global NULL UAV drain.
+                    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                    let mut seen_bufs: Vec<usize> = Vec::new();
+                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                        let raw = r.shadow.buffer.as_raw() as usize;
+                        if !seen_bufs.contains(&raw) {
+                            seen_bufs.push(raw);
+                            let p = std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(&r.shadow.buffer);
+                            uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(Some(p)),
+                                    }),
+                                },
+                            });
+                        }
+                    }
+                    if !uav_barriers.is_empty() {
+                        list.ResourceBarrier(&uav_barriers);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -7333,8 +7391,9 @@ impl Host {
         let pre_sync = card.as_mut().and_then(|c| c.pre_sync.take());
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
+        let placed_as = card.as_ref().map_or(0, |c| c.sent_as);
         for (shadow, at, bytes) in batch.placed.drain(..) {
-            shadow.placed_copy(at, &bytes);
+            shadow.placed_copy(at, &bytes, placed_as);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
@@ -8132,6 +8191,19 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    /// Like [`HostList::reset`], used when returning a completed list to the
+    /// idle pool immediately after its GPU fence finishes: defers dropping
+    /// `deferred.kept` COM references via [`retire`] when [`bury_lag`] is set.
+    pub(crate) fn reset_for_pool(&self) {
+        if bury_lag() > 0 {
+            let kept = std::mem::take(&mut self.deferred().kept);
+            if !kept.is_empty() {
+                retire(kept);
+            }
+        }
+        self.reset();
+    }
+
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         if crate::flash::on() {
@@ -11369,6 +11441,9 @@ struct Presenter {
     /// The swap chain is FFX's frame-interpolation one
     /// (`VICTORY_FSR_FRAMEGEN`, [`crate::framegen`]).
     framegen: Option<crate::framegen::Swap>,
+    /// The swap chain is NVIDIA Streamline's DLSS-G proxy swap chain
+    /// (`VICTORY_DLSS_FRAMEGEN`, [`crate::dlss`]).
+    dlss_fg: Option<crate::dlss::DlssSwap>,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -11547,6 +11622,7 @@ impl Meter {
                 let _ = (copy_ms, copy_mb, texture_ms, texture_mb, back_mb);
                 #[cfg(feature = "diagnostics")]
                 let _ = copy_stats_frames;
+                crate::list::thin::reset_line();
                 return;
             }
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -11976,6 +12052,9 @@ impl Host {
             if let Some(fg) = p.framegen.as_mut() {
                 fg.resizing();
             }
+            if let Some(fg) = p.dlss_fg.as_mut() {
+                fg.resizing();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
@@ -11994,6 +12073,9 @@ impl Host {
                     (p.width, p.height, p.format) = (buffer_width, buffer_height, format);
                     if let Some(fg) = p.framegen.as_mut() {
                         fg.resized(&p.swap_chain, (buffer_width, buffer_height), format);
+                    }
+                    if let Some(fg) = p.dlss_fg.as_mut() {
+                        fg.resized((buffer_width, buffer_height), format);
                     }
                     tracing::info!(
                         width = buffer_width,
@@ -12222,10 +12304,10 @@ impl Host {
             };
             let panel_slot = slot.map_or(0, |i| i + 1);
             let buffer_size = (buffer_width, buffer_height);
-            // FSR frame generation: this present's configuration (the
-            // picture's rectangle in the buffer, borderless or not, and the
-            // title's picture without its UI where it was taken), and
-            // whether a frame is generated before it.
+            // Frame generation (NVIDIA DLSS-G or AMD FSR): this present's
+            // configuration (the picture's rectangle in the buffer, borderless
+            // or not, and the title's picture without its UI where it was taken),
+            // and whether a frame is generated before it.
             let generated = p.framegen.as_mut().is_some_and(|fg| {
                 crate::framegen::presented_picture((width, height), desc.Format);
                 let at = boxed.map(|(_, at)| at);
@@ -12234,25 +12316,47 @@ impl Host {
                 let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format);
                 fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
             });
-            match p.framegen.as_mut() {
-                // Generating: the overlay in a texture of its own that FFX
-                // lays over each presented frame, not interpolated.
-                Some(fg) if generated => {
-                    let panel = &mut p.panel;
-                    let showing = panel.showing();
-                    fg.overlay(&self.device, buffer_size, format, showing, |ui| {
-                        copy.keep(ui);
-                        let held = crate::framegen::Swap::OVERLAY_STATE;
-                        panel.draw_onto(self, panel_slot, copy, ui, buffer_size, format, held, true)
-                    });
-                }
-                fg => {
-                    if let Some(fg) = fg {
-                        fg.no_overlay();
-                    }
+            let dlss_generated = if let Some(dlss_fg) = p.dlss_fg.as_mut() {
+                crate::framegen::presented_picture((width, height), desc.Format);
+                let at = boxed.map(|(_, at)| at);
+                let (x, y) = at.unwrap_or((0, 0));
+                let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
+                let hudless = dlss_fg.hudless_buffer(self, copy, (width, height), at, buffer_size, format);
+                let ui_tex = if hudless.is_none() && p.panel.showing() {
+                    dlss_fg.overlay_texture(&self.device, buffer_size, format)
+                } else {
+                    None
+                };
+                if let Some(ref ui) = ui_tex {
+                    copy.keep(ui);
+                    let held = crate::framegen::Swap::OVERLAY_STATE;
+                    p.panel.draw_onto(self, panel_slot, copy, ui, buffer_size, format, held, true);
+                } else {
                     p.panel.draw(self, panel_slot, copy, &back, buffer_size, format);
                 }
-            }
+                dlss_fg.before_present(&copy.list, (x, y, w, h), hudless.as_ref(), ui_tex.as_ref())
+            } else {
+                match p.framegen.as_mut() {
+                    // Generating: the overlay in a texture of its own that FFX
+                    // lays over each presented frame, not interpolated.
+                    Some(fg) if generated => {
+                        let panel = &mut p.panel;
+                        let showing = panel.showing();
+                        fg.overlay(&self.device, buffer_size, format, showing, |ui| {
+                            copy.keep(ui);
+                            let held = crate::framegen::Swap::OVERLAY_STATE;
+                            panel.draw_onto(self, panel_slot, copy, ui, buffer_size, format, held, true)
+                        });
+                    }
+                    fg => {
+                        if let Some(fg) = fg {
+                            fg.no_overlay();
+                        }
+                        p.panel.draw(self, panel_slot, copy, &back, buffer_size, format);
+                    }
+                }
+                false
+            };
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -12308,6 +12412,9 @@ impl Host {
                 if let Some(fg) = p.framegen.as_mut() {
                     fg.after_present(&p.swap_chain, generated);
                     p.panel.set_generation(fg.rate());
+                } else if let Some(fg) = p.dlss_fg.as_mut() {
+                    fg.after_present(dlss_generated);
+                    p.panel.set_generation(fg.rate());
                 }
                 p.panel.frame(p.meter.line_due());
             }
@@ -12348,20 +12455,28 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            // FSR frame generation: FFX's swap chain in place of DXGI's
-            // (said why where it is not).
+            // Frame generation swap chain: NVIDIA Streamline DLSS-G when active
+            // on an NVIDIA GPU, else AMD FFX when loaded, else plain DXGI.
             // (What the swap chain takes of the card is counted in the
             // ledger's line: `crate::ledger::measured`.)
             let made = crate::ledger::measured("the swap chain (and frame generation's)", || {
+                if let Some((dlss_fg, swap_chain)) = crate::dlss::DlssSwap::create(&factory, hwnd, &desc, &self.queue) {
+                    return Ok::<_, windows::core::Error>((None, Some(dlss_fg), swap_chain));
+                }
                 Ok::<_, windows::core::Error>(match crate::framegen::Swap::create(&factory, hwnd, &desc, &self.queue) {
-                    Some((fg, swap_chain)) => (Some(fg), swap_chain),
-                    None => (
-                        None,
-                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                    ),
+                    Some((fg, swap_chain)) => (Some(fg), None, swap_chain),
+                    None => {
+                        let sc = factory
+                            .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?;
+                        // When DLSS SR is active without DLSS-G, upgrade the swap chain so
+                        // Streamline's `presentCommon()` runs every frame.
+                        let sc = crate::dlss::upgrade_swap_chain(sc);
+                        (None, None, sc)
+                    }
                 })
             });
-            let (framegen, swap_chain) = made?;
+            let (framegen, dlss_fg, swap_chain) = made?;
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -12379,6 +12494,7 @@ impl Host {
                 panel: panel::Panel::new(),
                 clear_view: None,
                 framegen,
+                dlss_fg,
             })
         }
     }

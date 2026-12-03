@@ -49,17 +49,32 @@ const KEPT: &str = "/kept";
 
 /// The processes and the threads in each for `jobs` pipelines at once, with
 /// `others` processes of this executable running besides this one:
-/// `asked` (`VICTORY_WARM_PROCESSES`), else at most [`PROCESSES`] and no more
-/// than the driver's cache parts left. `None` when none is left.
-fn processes_and_threads(jobs: usize, others: usize, asked: Option<usize>) -> Option<(usize, usize)> {
-    let left = known::DRIVER_CACHE_PARTS.saturating_sub(1 + others);
-    let processes = match asked {
-        Some(n) => n.max(1),
-        None if left == 0 => return None,
-        None => left.min(PROCESSES),
+/// `asked` (`VICTORY_WARM_PROCESSES`), else at most [`PROCESSES`] and (on AMD,
+/// where `DxcCache` has 10 parts) no more than the driver's cache parts left.
+/// `None` when none is left on AMD.
+fn processes_and_threads_for(
+    jobs: usize,
+    others: usize,
+    asked: Option<usize>,
+    amd_cache_limit: bool,
+) -> Option<(usize, usize)> {
+    let processes = if amd_cache_limit {
+        let left = known::DRIVER_CACHE_PARTS.saturating_sub(1 + others);
+        match asked {
+            Some(n) => n.max(1),
+            None if left == 0 => return None,
+            None => left.min(PROCESSES),
+        }
+    } else {
+        asked.unwrap_or(PROCESSES).max(1)
     }
     .min(jobs.max(1));
     Some((processes, jobs.max(1).div_ceil(processes)))
+}
+
+#[cfg(test)]
+fn processes_and_threads(jobs: usize, others: usize, asked: Option<usize>) -> Option<(usize, usize)> {
+    processes_and_threads_for(jobs, others, asked, true)
 }
 
 /// How a process ends that stopped at a pipeline the host refused (see
@@ -200,20 +215,29 @@ pub fn run(
     let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let adapter = victory_shader::emit::host::probe_preferred_adapter();
+    let is_nvidia = adapter.as_ref().is_some_and(|a| a.vendor.is_nvidia());
+    let amd_cache_limit = !is_nvidia;
     let others = known::others_of_this_executable();
     let asked = std::env::var("VICTORY_WARM_PROCESSES").ok().and_then(|v| v.trim().parse().ok());
-    let Some((processes, threads)) = processes_and_threads(jobs, others, asked) else {
+    let Some((processes, threads)) = processes_and_threads_for(jobs, others, asked, amd_cache_limit) else {
         anyhow::bail!(
             "{others} other processes of this executable run: they hold all {} parts of the driver's cache, and what this \
              warm made would not be kept where the runs read it. Close them, or set VICTORY_WARM_PROCESSES to warm anyway.",
             known::DRIVER_CACHE_PARTS
         );
     };
-    if processes + 1 + others > known::DRIVER_CACHE_PARTS {
+    if amd_cache_limit && processes + 1 + others > known::DRIVER_CACHE_PARTS {
         println!(
             "warning: {processes} processes with this one and {others} others of this executable: past {} at once, AMD's \
              driver keeps what a process compiles where no run reads it",
             known::DRIVER_CACHE_PARTS
+        );
+    }
+    if is_nvidia && all.len() > 2_000 {
+        println!(
+            "note: NVIDIA GPU detected — set NVIDIA Control Panel -> Shader Cache Size to Unlimited (or >= 10 GB) \
+             so warmed pipelines are not evicted from DXCache"
         );
     }
     println!(
@@ -702,6 +726,8 @@ mod tests {
         // Asked for: as asked (no more than the jobs).
         assert_eq!(processes_and_threads(21, 9, Some(21)), Some((21, 1)));
         assert_eq!(processes_and_threads(2, 0, Some(5)), Some((2, 1)));
+        // NVIDIA does not hit AMD's 10-part DxcCache limit.
+        assert_eq!(processes_and_threads_for(21, 9, None, false), Some((8, 3)));
     }
 
     #[test]

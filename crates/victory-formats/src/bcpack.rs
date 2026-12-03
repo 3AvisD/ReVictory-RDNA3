@@ -373,8 +373,12 @@ fn decode_with(
             block,
             plain(&t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         ),
-        6 => blocks(t, lanes, dst, block, bc6(&t.bc6)),
-        _ => blocks(t, lanes, dst, block, bc7(t)),
+        6 => BC6_HISTORY.with_borrow_mut(|history| {
+            blocks(t, lanes, dst, block, bc6(&t.bc6, history))
+        }),
+        _ => BC7_HISTORY.with_borrow_mut(|history| {
+            blocks(t, lanes, dst, block, bc7(t, history))
+        }),
     }
 }
 
@@ -1046,9 +1050,18 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
+thread_local! {
+    /// Per-thread BC7 history ring reused across decode calls so DirectStorage
+    /// texture decodes never pay per-call heap allocation or zero-init.
+    static BC7_HISTORY: std::cell::RefCell<Vec<(Bc7Ep, Bc7Ix)>> =
+        std::cell::RefCell::new(vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY]);
+}
+
 /// Makes the blocks of BC7 (block `i` from its record).
-fn bc7(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+fn bc7<'a>(
+    t: &'a Tables,
+    history: &'a mut [(Bc7Ep, Bc7Ix)],
+) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a {
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     move |i, s, block| {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1352,11 +1365,17 @@ fn bc6_index_bits(mode: u8) -> u8 {
     }
 }
 
+thread_local! {
+    /// Per-thread BC6H history ring reused across decode calls.
+    static BC6_HISTORY: std::cell::RefCell<Vec<(Bc6Ep, Bc6Ix)>> =
+        std::cell::RefCell::new(vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY]);
+}
+
 /// Makes the blocks of BC6H (block `i` from its record).
-fn bc6(
-    dictionary: &[(Bc6Ep, Bc6Ix)],
-) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+fn bc6<'a>(
+    dictionary: &'a [(Bc6Ep, Bc6Ix)],
+    history: &'a mut [(Bc6Ep, Bc6Ix)],
+) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a {
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {

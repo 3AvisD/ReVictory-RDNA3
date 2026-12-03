@@ -366,6 +366,21 @@ static LATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) fn peek() -> Option<([u64; 4], [u64; 3])> {
     (wanted() && on()).then(|| (STATS.each_ref().map(|s| s.load(Relaxed)), LATE.each_ref().map(|s| s.load(Relaxed))))
 }
+
+/// Resets the per-second [`STATS`] and [`LATE`] counters when the verbose
+/// stats log line is skipped (release builds) so the overlay shows the last
+/// second rather than a cumulative lifetime total and frozen startup spike.
+pub(crate) fn reset_line() {
+    if !wanted() || !on() {
+        return;
+    }
+    for s in &STATS {
+        s.swap(0, Relaxed);
+    }
+    for l in &LATE {
+        l.swap(0, Relaxed);
+    }
+}
 /// The clock of [`Recording::submitted_at`].
 static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
 
@@ -636,7 +651,20 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            const BACKS_MOST: usize = 256;
+            let keep = {
+                let mut backs = held(&BACKS);
+                if backs.len() < BACKS_MOST {
+                    backs.push(inner.back);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !keep {
+                // SAFETY: `back_list` created this with `Box::into_raw(boxed_lazy(..))`.
+                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+            }
         }
     }
 }
@@ -651,16 +679,14 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A list of ours, closed (no host command allocator until its first `reset`).
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_lazy(kind)).cast_const().cast()
 }
 
 fn start() {

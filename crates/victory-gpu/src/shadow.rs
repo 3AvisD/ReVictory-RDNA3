@@ -5795,8 +5795,12 @@ impl Shadow {
                 now
             };
             if let Some((now, written)) = answer {
-                // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                // (A range whose blocks rest after a write has no guard now;
+                // soft-page ranges are tracked via soft::writes and never
+                // belong in kernel GetWriteWatch ask_once / ask_ahead.)
+                let guarded = crate::watch::guarded(from, to)
+                    || crate::soft::involved(from, to)
+                    || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 #[cfg(feature = "diagnostics")]

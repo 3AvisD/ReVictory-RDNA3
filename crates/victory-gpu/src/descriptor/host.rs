@@ -234,6 +234,10 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// RAM shadow of title-slot entries in `strides` (`stride_kind`,
+    /// `address`, `size`) so unchanged fields skip scattered WC
+    /// `write_volatile` flushes across 0 / 8 MiB / 24 MiB offsets.
+    title_meta: Box<[(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32)]>,
     /// Per dynamic slot, its entry in the table of view sizes
     /// ([`HostHeap::size_is`]): the table is memory the CPU only writes, and
     /// most slots are made again with a view of the same size.
@@ -3092,6 +3096,15 @@ impl HostHeap {
             lane_chunks: (0..LANES).map(|_| LaneChunk(Mutex::new((u32::MAX, 0)))).collect(),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            title_meta: (0..if strides.is_some() { count.min(victory_shader::emit::SLOT_STRIDES_COUNT) } else { 0 })
+                .map(|_| {
+                    (
+                        std::sync::atomic::AtomicU32::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
+                        std::sync::atomic::AtomicU32::new(0),
+                    )
+                })
+                .collect(),
             strides,
             sizes: (0..if sampler { 0 } else { extra }).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             buffers: Slots::new(count as usize),
@@ -4922,14 +4935,9 @@ impl HostHeap {
         }
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
-        if let Some((_, _, data)) = &self.strides
-            && index < victory_shader::emit::SLOT_STRIDES_COUNT
-        {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
-            write_view_address(*data, index, view);
-        }
+        let address = view.and_then(view_address).unwrap_or(0);
+        let size = view.map_or(0, view_size);
+        self.write_title_meta(index, stride.unwrap_or(0) | kind, address, size);
         let was = if stride.is_some() && !(tabled_read && self.copied_waits()) {
             self.buffers.put(index);
             true
@@ -4942,11 +4950,44 @@ impl HostHeap {
         stale
     }
 
+    /// Writes `(stride_kind, address, size)` into the WC `self.strides` upload
+    /// buffer only for fields that differ from our RAM shadow `self.title_meta`,
+    /// avoiding redundant scattered WC bus flushes across 0 / 8 MiB / 24 MiB.
+    #[inline]
+    fn write_title_meta(&self, index: u32, stride_kind: u32, address: u64, size: u32) {
+        let Some((_, _, data)) = &self.strides else {
+            return;
+        };
+        let Some((s_cached, a_cached, z_cached)) = self.title_meta.get(index as usize) else {
+            return;
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        use victory_shader::emit::{VIEW_ADDRESSES, VIEW_SIZES};
+        const _: () = assert!(VIEW_ADDRESSES.is_multiple_of(8));
+        // SAFETY: `index < title_meta.len() <= SLOT_STRIDES_COUNT`, so all
+        // three offsets lie within `SLOT_STRIDES_BYTES`; shaders read while we
+        // write (each word is one the slot had or has).
+        unsafe {
+            if s_cached.load(Relaxed) != stride_kind {
+                s_cached.store(stride_kind, Relaxed);
+                (*data as *mut u32).add(index as usize).write_volatile(stride_kind);
+            }
+            if a_cached.load(Relaxed) != address {
+                a_cached.store(address, Relaxed);
+                ((*data + VIEW_ADDRESSES as usize) as *mut u64).add(index as usize).write_volatile(address);
+            }
+            if z_cached.load(Relaxed) != size {
+                z_cached.store(size, Relaxed);
+                ((*data + VIEW_SIZES as usize) as *mut u32).add(index as usize).write_volatile(size);
+            }
+        }
+    }
+
     /// Fast-path [`HostHeap::note_buffer_with`] for a buffer view whose
     /// [`BufferMeta`] was already computed or cached in [`MirrorCache`]:
     /// skips texture checks, placed-view parsing, and redundant `view_stride`/
     /// `view_kind`/`view_address`/`view_size` parses.
-    fn note_buffer_meta(&self, index: u32, meta: BufferMeta, seen: bool, note_change: bool, tabled_read: bool) {
+    fn note_buffer_meta(&self, index: u32, meta: BufferMeta, seen: bool, note_change: bool, tabled_read: bool, write_wc: bool) {
         if self.sampler {
             return;
         }
@@ -4968,22 +5009,8 @@ impl HostHeap {
             placed.forget(index);
             self.spanned.remove(index);
         }
-        if let Some((_, _, data)) = &self.strides
-            && index < victory_shader::emit::SLOT_STRIDES_COUNT
-        {
-            use victory_shader::emit::{VIEW_ADDRESSES, VIEW_SIZES};
-            const _: () = assert!(VIEW_ADDRESSES.is_multiple_of(8));
-            // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read
-            // it while we write (each word is one the slot had or has).
-            unsafe {
-                (*data as *mut u32)
-                    .add(index as usize)
-                    .write_volatile(meta.stride.unwrap_or(0) | meta.kind);
-                let at = (*data + VIEW_ADDRESSES as usize) as *mut u64;
-                let sizes = (*data + VIEW_SIZES as usize) as *mut u32;
-                at.add(index as usize).write_volatile(meta.address);
-                sizes.add(index as usize).write_volatile(meta.size);
-            }
+        if write_wc {
+            self.write_title_meta(index, meta.stride.unwrap_or(0) | meta.kind, meta.address, meta.size);
         }
         let was = if meta.stride.is_some() && !(tabled_read && self.copied_waits()) {
             self.buffers.put(index);
@@ -5714,7 +5741,7 @@ impl HostHeap {
             size,
             stamp_range: (address, u64::from(size)),
         };
-        self.note_buffer_meta(index, meta, true, true, true);
+        self.note_buffer_meta(index, meta, true, true, true, false);
         self.quick_is(index, 0);
         self.made.set(index, key);
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -5791,7 +5818,7 @@ impl HostHeap {
             size,
             stamp_range: (address, u64::from(size)),
         };
-        self.note_buffer_meta(index, meta, true, true, true);
+        self.note_buffer_meta(index, meta, true, true, true, false);
         self.quick_is(index, 0);
         self.made.set(index, key);
         let bytes = u64::from(constant_bytes(size)).min(room) & !3;
@@ -5940,7 +5967,7 @@ impl HostHeap {
         if self.made.get(index).unwrap_or(0) == key {
             return;
         }
-        self.note_buffer_meta(index, meta, true, note_change, tabled_read);
+        self.note_buffer_meta(index, meta, true, note_change, tabled_read, true);
         self.quick_is(index, 0);
         self.made.set(index, key);
         // SAFETY: a slot of a heap the card does not see, and one of ours.
@@ -6028,56 +6055,52 @@ impl HostHeap {
         f: &mut Option<F>,
     ) -> bool {
         let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
-        let stale_round = MIRROR_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            cache.as_ref().is_some_and(|c| c.round != round)
-        });
-        if stale_round {
-            MIRROR_CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if let Some(cache) = cache.as_mut()
-                    && cache.round != round
-                {
-                    cache.round = round;
-                    cache.begun = crate::frame::current();
-                    let old = std::mem::take(&mut cache.made);
-                    if !old.is_empty() {
-                        crate::host::later(move || drop(old));
-                    }
-                }
-            });
-            return false;
-        }
         MIRROR_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            let Some(cache) = cache.as_ref() else {
-                return false;
-            };
-            let Some((place, twinned, made_at, kept, meta, view)) = cache.made.get(&key) else {
-                return false;
-            };
-            if !super::record_live(i, generation) {
-                return false;
+            {
+                let c = cache.borrow();
+                let Some(c) = c.as_ref() else {
+                    return false;
+                };
+                if c.round == round {
+                    let Some((place, twinned, made_at, kept, meta, view)) = c.made.get(&key) else {
+                        return false;
+                    };
+                    if !super::record_live(i, generation) {
+                        return false;
+                    }
+                    if crate::shadow::copies_stamp(meta.stamp_range.0, meta.stamp_range.1.max(1)) != Some(*made_at) {
+                        return false;
+                    }
+                    self.commit_cached_buffer(
+                        index,
+                        key,
+                        *twinned,
+                        *meta,
+                        kept,
+                        c.slot(*place),
+                        c.slot(*place + 1),
+                        note_change,
+                        tabled_read,
+                        true,
+                    );
+                    if let Some(f) = f.take() {
+                        f(view);
+                    }
+                    return true;
+                }
             }
-            if crate::shadow::copies_stamp(meta.stamp_range.0, meta.stamp_range.1.max(1)) != Some(*made_at) {
-                return false;
+            let mut c = cache.borrow_mut();
+            if let Some(c) = c.as_mut()
+                && c.round != round
+            {
+                c.round = round;
+                c.begun = crate::frame::current();
+                let old = std::mem::take(&mut c.made);
+                if !old.is_empty() {
+                    crate::host::later(move || drop(old));
+                }
             }
-            self.commit_cached_buffer(
-                index,
-                key,
-                *twinned,
-                *meta,
-                kept,
-                cache.slot(*place),
-                cache.slot(*place + 1),
-                note_change,
-                tabled_read,
-                true,
-            );
-            if let Some(f) = f.take() {
-                f(view);
-            }
-            true
+            false
         })
     }
 
@@ -6677,13 +6700,7 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     }
 }
 
-/// Enters the title address of `view` (0 for none, or a view that is no
-/// buffer's or structure's) at title slot `index` of the view addresses
-/// after the strides in the mapping at `data`
-/// (`victory_shader::emit::VIEW_ADDRESSES`): shaders that pick a view at a
-/// computed index and read its address as a pointer read it there.
-/// Also enters the bytes the view spans in the table after that
-/// (`victory_shader::emit::VIEW_SIZES`, [`view_size`]).
+#[cfg(test)]
 fn write_view_address(data: usize, index: u32, view: Option<&View>) {
     use victory_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES};
     if index >= SLOT_STRIDES_COUNT {

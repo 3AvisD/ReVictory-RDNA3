@@ -237,8 +237,11 @@ pub(super) fn shared_spare_limit(limited: bool) -> u64 {
 }
 
 pub(super) fn shared_bucket_for(size: u64, nvidia_mode: bool) -> u64 {
-    let cap = if nvidia_mode { SHARED_SPARE_MAX_ONE } else { 2 << 20 };
-    if size > 0 && size <= cap { size.max(SHARED_SPARE_MIN_BUCKET).next_power_of_two() } else { size }
+    if nvidia_mode && size > 0 && size <= SHARED_SPARE_MAX_ONE {
+        size.max(SHARED_SPARE_MIN_BUCKET).next_power_of_two()
+    } else {
+        size
+    }
 }
 
 pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {

@@ -1108,9 +1108,15 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     let asked_of = ranges
         .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1) && !gpu_only(r.0, r.1))
+        // Not view memory known by its bits or soft-page ranges: the kernel
+        // would refuse the asking (and, asked together with others, theirs).
+        .filter(|r| {
+            r.0 < r.1
+                && !published(r.0, r.1)
+                && !refused_as_view(r.0, r.1)
+                && !gpu_only(r.0, r.1)
+                && !crate::soft::involved(r.0, r.1)
+        })
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)));
     pieces.extend(asked_of);
     if pieces.len() < 2 {
@@ -1401,7 +1407,13 @@ fn ask_once_held(ranges: &[(usize, usize)]) {
     pieces.extend(
         ranges
             .iter()
-            .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1) && !gpu_only(r.0, r.1))
+            .filter(|r| {
+                r.0 < r.1
+                    && !published(r.0, r.1)
+                    && !refused_as_view(r.0, r.1)
+                    && !gpu_only(r.0, r.1)
+                    && !crate::soft::involved(r.0, r.1)
+            })
             .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))),
     );
     if pieces.is_empty() {
@@ -1912,7 +1924,12 @@ pub(crate) fn ask_early_ranges(ranges: &[(usize, usize)], stop: &std::sync::atom
     let gen_before = our_write_gen();
     let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for &(start, end) in ranges {
-        if start < end && !published(start, end) && !refused_as_view(start, end) && !gpu_only(start, end) {
+        if start < end
+            && !published(start, end)
+            && !refused_as_view(start, end)
+            && !gpu_only(start, end)
+            && !crate::soft::involved(start, end)
+        {
             pieces.push((start / PAGE, end.div_ceil(PAGE)));
         }
     }
@@ -2492,7 +2509,10 @@ impl Claims {
         let mut spun = 0u64;
         for &block in blocks {
             let mut tries = 0u32;
-            while !BUSY.try_set(block) {
+            loop {
+                if !BUSY.has(block) && BUSY.try_set(block) {
+                    break;
+                }
                 tries += 1;
                 spun += 1;
                 if tries < 64 {
@@ -2793,6 +2813,15 @@ impl Bits {
         if let Some(piece) = self.piece(word) {
             piece[word % Bits::WORDS].fetch_or(1 << (block % 64), SeqCst);
         }
+    }
+
+    /// Lock-free read-only check (no atomic RMW / cache-line invalidation).
+    #[inline]
+    fn has(&self, block: usize) -> bool {
+        let word = block / 64;
+        let bit = 1 << (block % 64);
+        self.piece(word)
+            .is_some_and(|piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
     }
 
     /// Sets it if it was not set: whether it was not.
@@ -3780,6 +3809,10 @@ fn left_alone_in(from: usize, to: usize) -> Vec<(usize, usize)> {
     parts
 }
 
+/// Lock-free filter for blocks currently recorded in `Guards::opened`: avoids
+/// acquiring `Guards::opened` mutex on the ~99% of guarded blocks not resting.
+static RESTING: Bits = Bits::new();
+
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
         left_alone_now(block)
@@ -3787,24 +3820,30 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        if rest.is_zero() {
+        if rest.is_zero() || !RESTING.has(block) {
             return false;
         }
         let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        opened.get(&block).is_some_and(|o| {
+        let resting = opened.get(&block).is_some_and(|o| {
             let elapsed = o.at.elapsed();
             let longer = o.rest(rest);
             if elapsed >= rest && elapsed < longer {
                 port6_count(P6_RESTED_HOT, 1);
             }
             elapsed < longer
-        })
+        });
+        drop(opened);
+        if !resting {
+            RESTING.clear_was(block);
+        }
+        resting
     }
 
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
         const MANY: usize = 1 << 13;
         let rest = rest();
+        RESTING.set(block);
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
             let keep = std::time::Duration::from_millis(50).max(hot_rest() + std::time::Duration::from_millis(50));

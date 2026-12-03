@@ -149,6 +149,10 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// The address of the builder's root view it was first taken for, when
+    /// nothing packed was there yet (the title's streaming had not come): if
+    /// a packed structure lands at that address the page is theirs after all.
+    view: Option<u64>,
 }
 
 /// A shared 2 GiB reserved raw-UAV buffer whose 64 MiB chunks are backed
@@ -266,6 +270,13 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Pages given back with them.
+    given: u64,
+    /// Of the pages that came for another view: for a program that only
+    /// reads, for a view the builder also writes, for one it only reads; and
+    /// those of the builder's that a packed structure landed on after all.
+    views: [u64; 3],
+    adopted: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -646,6 +657,7 @@ impl Memory {
                 born: self.frame,
                 owners: 0,
                 theirs: false,
+                view: None,
             },
         );
         self.order.push(page);
@@ -653,32 +665,44 @@ impl Memory {
         self.mark_directory_dirty();
     }
 
+    /// `page`'s place in its arena is free again and the directory has no
+    /// entry of it (the caller marks the directory dirty).
+    fn give_back(&mut self, page: u64) {
+        let Some(held) = self.pages.remove(&page) else { return };
+        if let Some(ci) = held.chunk
+            && let Some(c) = self.arena_chunks.get_mut(ci)
+        {
+            c.free_pages += 1;
+        }
+        self.free.push(FreePage {
+            slot: held.slot,
+            gpu_offset: held.gpu_offset,
+            chunk: held.chunk,
+            at: held.at,
+            shadow: held.shadow,
+        });
+        // SAFETY: an entry of the directory, under the mutex.
+        unsafe { self.entry(page).write_volatile(0) };
+    }
+
     /// The packed structure at `address` is gone: the pages it alone had are
     /// given back.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
         let mut cleared = false;
-        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+        let last = (address + packed.len - 1) / PAGE;
+        // Its own pages, and those past its end that were taken for the
+        // builder's view of this address before it was known how long it is.
+        for page in address / PAGE..=last.max((address + VIEW - 1) / PAGE) {
             let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
+            if page <= last {
+                held.owners = held.owners.saturating_sub(1);
+            } else if held.view != Some(address) {
+                continue;
+            }
             if held.owners == 0 && held.theirs {
-                let chunk = held.chunk;
-                let fp = FreePage {
-                    slot: held.slot,
-                    gpu_offset: held.gpu_offset,
-                    chunk,
-                    at: held.at,
-                    shadow: held.shadow.clone(),
-                };
-                if let Some(ci) = chunk
-                    && let Some(c) = self.arena_chunks.get_mut(ci)
-                {
-                    c.free_pages += 1;
-                }
-                self.free.push(fp);
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+                self.give_back(page);
+                self.stats.given += 1;
                 cleared = true;
             }
         }
@@ -874,7 +898,22 @@ impl Memory {
                 }
                 if let Some(held) = self.pages.get_mut(&page) {
                     held.owners += 1;
-                    held.theirs |= new;
+                    // (A page taken for this address's view while the
+                    // structure was still on its way is held for nothing else.)
+                    if !new && !held.theirs && held.view == Some(address) {
+                        self.stats.adopted += 1;
+                    }
+                    held.theirs |= new || held.view == Some(address);
+                }
+            }
+            for page in last + 1..=(address + VIEW - 1) / PAGE {
+                if let Some(held) = self.pages.get_mut(&page)
+                    && held.view == Some(address)
+                {
+                    if !held.theirs {
+                        self.stats.adopted += 1;
+                    }
+                    held.theirs = true;
                 }
             }
             self.stats.packed_bytes += len;
@@ -1088,8 +1127,8 @@ impl Memory {
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} pools), {} view slots in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
+             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went ({} pages given back, {} free), \
+             and pages for constants {}, views written {}, others {} (for programs that read {}, for views the builder writes {}, for views it reads {}; {} of the builder's taken over by a packed structure), upload memory {}, faults in all {}; \
              copies by address {} MB in the card's memory, {} MB in the PC's (VICTORY_MEMORY_CARD_SHARE)",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
@@ -1109,9 +1148,15 @@ impl Memory {
             self.windows,
             s.packed_bytes >> 10,
             s.gone,
+            s.given,
+            self.free.len(),
             s.came[0],
             s.came[1],
             s.came[2],
+            s.views[0],
+            s.views[1],
+            s.views[2],
+            s.adopted,
             s.came[3],
             self.faulted,
             crate::shadow::by_address_bytes()[0] >> 20,
@@ -1361,8 +1406,25 @@ pub(crate) fn ready(
                 came[3] += held(m).saturating_sub(before);
             }
             None => {
+                // Pages the builder's view takes now may turn out to be a
+                // packed structure's when the list is submitted
+                // ([`Memory::land`]): they are marked, to be given back with it.
+                let pages = at / PAGE..=(at + VIEW - 1) / PAGE;
+                let fresh: [bool; 8] =
+                    std::array::from_fn(|i| (i as u64) < VIEW / PAGE + 1 && m.copy_of(at / PAGE + i as u64).is_none());
                 m.ready(at, if builds { VIEW } else { PAGE });
-                came[2] += held(m).saturating_sub(before);
+                for (i, page) in pages.enumerate() {
+                    if fresh[i]
+                        && let Some(held) = m.pages.get_mut(&page)
+                    {
+                        if builds {
+                            held.view = Some(at);
+                        }
+                    }
+                }
+                let n = held(m).saturating_sub(before);
+                came[2] += n;
+                m.stats.views[if !builds { 0 } else if written.contains(&at) { 1 } else { 2 }] += n;
             }
         }
     }

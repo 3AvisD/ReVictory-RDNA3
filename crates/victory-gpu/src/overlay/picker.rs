@@ -36,6 +36,8 @@ pub enum PickerResult {
     Selected(String),
     /// User created a new profile (`name`, optional `copy_from` source profile).
     Create { name: String, copy_from: Option<String> },
+    /// User renamed an existing custom profile (`old_name` → `new_name`).
+    Rename { old_name: String, new_name: String },
     /// User pressed Cancel / Esc / B.
     Cancelled,
 }
@@ -49,13 +51,20 @@ pub enum PadNav {
     Cancel,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    List,
+    Create,
+    Rename { old_name: String },
+}
+
 struct Session {
     entries: Vec<PickerEntry>,
     active_name: String,
     /// Index of the highlighted row (`0..entries.len()` for profiles,
     /// `entries.len()` for the "+ New Profile" action row).
     selected: usize,
-    creating: bool,
+    mode: Mode,
     new_name: String,
     copy_from_active: bool,
     error: Option<String>,
@@ -97,7 +106,7 @@ pub fn open(entries: Vec<PickerEntry>, active_name: &str) -> PickerResult {
             entries,
             active_name: active_name.to_owned(),
             selected: initial,
-            creating: false,
+            mode: Mode::List,
             new_name: String::new(),
             copy_from_active: false,
             error: None,
@@ -130,8 +139,8 @@ pub fn open(entries: Vec<PickerEntry>, active_name: &str) -> PickerResult {
 pub fn cancel() {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(session) = guard.as_mut() {
-        if session.creating {
-            session.creating = false;
+        if session.mode != Mode::List {
+            session.mode = Mode::List;
             session.error = None;
             return;
         }
@@ -148,7 +157,7 @@ pub fn push_nav(nav: PadNav) {
     }
 }
 
-fn validate_inline_name(raw: &str, entries: &[PickerEntry]) -> Result<String, String> {
+fn validate_inline_name(raw: &str, entries: &[PickerEntry], ignore_name: Option<&str>) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
         return Err("Enter a profile name.".to_owned());
@@ -172,7 +181,10 @@ fn validate_inline_name(raw: &str, entries: &[PickerEntry]) -> Result<String, St
     if RESERVED.iter().any(|r| name.eq_ignore_ascii_case(r)) {
         return Err(format!("\"{name}\" is a reserved Windows name."));
     }
-    if entries.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
+    if entries.iter().any(|e| {
+        e.name.eq_ignore_ascii_case(name)
+            && !ignore_name.is_some_and(|ign| e.name.eq_ignore_ascii_case(ign))
+    }) {
         return Err(format!("Profile \"{name}\" already exists."));
     }
     Ok(name.to_owned())
@@ -248,7 +260,8 @@ pub(crate) fn draw(ctx: &egui::Context) {
     // Drain keyboard & gamepad navigation events.
     let total_rows = session.entries.len() + 1; // +1 for "+ NEW PROFILE"
     let mut navs: Vec<PadNav> = session.pad_queue.drain(..).collect();
-    if !session.creating {
+    let mut start_rename_selected = false;
+    if session.mode == Mode::List {
         ctx.input(|i| {
             if i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::W) {
                 navs.push(PadNav::Up);
@@ -258,6 +271,9 @@ pub(crate) fn draw(ctx: &egui::Context) {
             }
             if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
                 navs.push(PadNav::Confirm);
+            }
+            if i.key_pressed(Key::F2) {
+                start_rename_selected = true;
             }
             if i.key_pressed(Key::Escape) {
                 navs.push(PadNav::Cancel);
@@ -271,10 +287,21 @@ pub(crate) fn draw(ctx: &egui::Context) {
         });
     }
 
+    if start_rename_selected
+        && session.mode == Mode::List
+        && let Some(entry) = session.entries.get(session.selected)
+        && !entry.is_default
+    {
+        session.new_name = entry.name.clone();
+        session.mode = Mode::Rename { old_name: entry.name.clone() };
+        session.error = None;
+        session.focus_input = true;
+    }
+
     for nav in navs {
-        if session.creating {
+        if session.mode != Mode::List {
             if nav == PadNav::Cancel {
-                session.creating = false;
+                session.mode = Mode::List;
                 session.error = None;
             }
             continue;
@@ -293,7 +320,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                     DONE.notify_all();
                     return;
                 } else {
-                    session.creating = true;
+                    session.mode = Mode::Create;
                     session.new_name.clear();
                     session.error = None;
                     session.focus_input = true;
@@ -345,198 +372,314 @@ pub(crate) fn draw(ctx: &egui::Context) {
                 });
             });
             ui.add_space(2.0);
+            let subtitle = match &session.mode {
+                Mode::Create => "Create a new isolated save profile. Your Default saves stay untouched.".to_owned(),
+                Mode::Rename { old_name } => format!("Rename save profile \"{old_name}\" without losing its saves."),
+                Mode::List => "Choose a save profile. Each profile keeps its own separate saves.".to_owned(),
+            };
             ui.label(
-                RichText::new(if session.creating {
-                    "Create a new isolated save profile. Your Default saves stay untouched."
-                } else {
-                    "Choose a save profile. Each profile keeps its own separate saves."
-                })
-                .font(FontId::proportional(12.5))
-                .color(SUBTEXT),
+                RichText::new(subtitle)
+                    .font(FontId::proportional(12.5))
+                    .color(SUBTEXT),
             );
             ui.add_space(12.0);
             let sep = ui.allocate_space(vec2(ui.available_width(), 1.0)).1;
             ui.painter().line_segment([sep.left_center(), sep.right_center()], Stroke::new(1.0_f32, HAIRLINE));
             ui.add_space(10.0);
 
-            if session.creating {
-                ui.label(RichText::new("PROFILE NAME").font(FontId::proportional(11.0)).strong().color(DIM));
-                ui.add_space(4.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut session.new_name)
-                        .desired_width(ui.available_width())
-                        .char_limit(24)
-                        .hint_text("e.g. Testing, Story, Modded"),
-                );
-                if session.focus_input {
-                    resp.request_focus();
-                    session.focus_input = false;
-                }
-                let enter_submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-                ui.add_space(10.0);
-                ui.checkbox(
-                    &mut session.copy_from_active,
-                    RichText::new(format!("Copy current saves from \"{}\"", session.active_name))
-                        .font(FontId::proportional(13.0))
-                        .color(TEXT),
-                );
-                if let Some(err) = &session.error {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(err).font(FontId::proportional(12.0)).color(AMBER));
-                }
-                ui.add_space(14.0);
-
-                let mut submit = enter_submit;
-                ui.horizontal(|ui| {
-                    let create_btn = egui::Button::new(
-                        RichText::new("CREATE & SWITCH").font(FontId::proportional(12.5)).strong().color(INK_DARK),
-                    )
-                    .fill(ROSE)
-                    .corner_radius(CornerRadius::same(3));
-                    if ui.add_sized(vec2(160.0, 32.0), create_btn).clicked() {
-                        submit = true;
+            match session.mode.clone() {
+                Mode::Create => {
+                    ui.label(RichText::new("PROFILE NAME").font(FontId::proportional(11.0)).strong().color(DIM));
+                    ui.add_space(4.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut session.new_name)
+                            .desired_width(ui.available_width())
+                            .char_limit(24)
+                            .hint_text("e.g. Testing, Story, Modded"),
+                    );
+                    if session.focus_input {
+                        resp.request_focus();
+                        session.focus_input = false;
                     }
-                    ui.add_space(8.0);
-                    let back_btn = egui::Button::new(
-                        RichText::new("BACK").font(FontId::proportional(12.5)).strong().color(TEXT),
-                    )
-                    .fill(PANEL_DARK)
-                    .stroke(Stroke::new(1.0_f32, BORDER_CRISP))
-                    .corner_radius(CornerRadius::same(3));
-                    if ui.add_sized(vec2(96.0, 32.0), back_btn).clicked() {
-                        session.creating = false;
-                        session.error = None;
-                    }
-                });
+                    let enter_submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
-                if submit {
-                    match validate_inline_name(&session.new_name, &session.entries) {
-                        Ok(clean) => {
-                            let copy_from = session.copy_from_active.then(|| session.active_name.clone());
-                            session.result = Some(PickerResult::Create { name: clean, copy_from });
+                    ui.add_space(10.0);
+                    ui.checkbox(
+                        &mut session.copy_from_active,
+                        RichText::new(format!("Copy current saves from \"{}\"", session.active_name))
+                            .font(FontId::proportional(13.0))
+                            .color(TEXT),
+                    );
+                    if let Some(err) = &session.error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).font(FontId::proportional(12.0)).color(AMBER));
+                    }
+                    ui.add_space(14.0);
+
+                    let mut submit = enter_submit;
+                    ui.horizontal(|ui| {
+                        let create_btn = egui::Button::new(
+                            RichText::new("CREATE & SWITCH").font(FontId::proportional(12.5)).strong().color(INK_DARK),
+                        )
+                        .fill(ROSE)
+                        .corner_radius(CornerRadius::same(3));
+                        if ui.add_sized(vec2(160.0, 32.0), create_btn).clicked() {
+                            submit = true;
+                        }
+                        ui.add_space(8.0);
+                        let back_btn = egui::Button::new(
+                            RichText::new("BACK").font(FontId::proportional(12.5)).strong().color(TEXT),
+                        )
+                        .fill(PANEL_DARK)
+                        .stroke(Stroke::new(1.0_f32, BORDER_CRISP))
+                        .corner_radius(CornerRadius::same(3));
+                        if ui.add_sized(vec2(96.0, 32.0), back_btn).clicked() {
+                            session.mode = Mode::List;
+                            session.error = None;
+                        }
+                    });
+
+                    if submit {
+                        match validate_inline_name(&session.new_name, &session.entries, None) {
+                            Ok(clean) => {
+                                let copy_from = session.copy_from_active.then(|| session.active_name.clone());
+                                session.result = Some(PickerResult::Create { name: clean, copy_from });
+                                DONE.notify_all();
+                            }
+                            Err(e) => {
+                                session.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Mode::Rename { old_name } => {
+                    ui.label(RichText::new("NEW PROFILE NAME").font(FontId::proportional(11.0)).strong().color(DIM));
+                    ui.add_space(4.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut session.new_name)
+                            .desired_width(ui.available_width())
+                            .char_limit(24)
+                            .hint_text("Enter new profile name"),
+                    );
+                    if session.focus_input {
+                        resp.request_focus();
+                        session.focus_input = false;
+                    }
+                    let enter_submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+                    if let Some(err) = &session.error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).font(FontId::proportional(12.0)).color(AMBER));
+                    }
+                    ui.add_space(14.0);
+
+                    let mut submit = enter_submit;
+                    ui.horizontal(|ui| {
+                        let rename_btn = egui::Button::new(
+                            RichText::new("RENAME & SELECT").font(FontId::proportional(12.5)).strong().color(INK_DARK),
+                        )
+                        .fill(ROSE)
+                        .corner_radius(CornerRadius::same(3));
+                        if ui.add_sized(vec2(160.0, 32.0), rename_btn).clicked() {
+                            submit = true;
+                        }
+                        ui.add_space(8.0);
+                        let back_btn = egui::Button::new(
+                            RichText::new("BACK").font(FontId::proportional(12.5)).strong().color(TEXT),
+                        )
+                        .fill(PANEL_DARK)
+                        .stroke(Stroke::new(1.0_f32, BORDER_CRISP))
+                        .corner_radius(CornerRadius::same(3));
+                        if ui.add_sized(vec2(96.0, 32.0), back_btn).clicked() {
+                            session.mode = Mode::List;
+                            session.error = None;
+                        }
+                    });
+
+                    if submit {
+                        match validate_inline_name(&session.new_name, &session.entries, Some(&old_name)) {
+                            Ok(clean) => {
+                                if clean == old_name {
+                                    session.mode = Mode::List;
+                                    session.error = None;
+                                } else {
+                                    session.result = Some(PickerResult::Rename { old_name, new_name: clean });
+                                    DONE.notify_all();
+                                }
+                            }
+                            Err(e) => {
+                                session.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Mode::List => {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        let mut clicked_idx: Option<usize> = None;
+                        let mut rename_target: Option<String> = None;
+                        for (idx, entry) in session.entries.iter().enumerate() {
+                            let is_selected = session.selected == idx;
+                            let is_active = entry.name.eq_ignore_ascii_case(&session.active_name);
+                            let row_h = 46.0;
+                            let (row_rect, resp) =
+                                ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                            if resp.hovered() {
+                                session.selected = idx;
+                            }
+                            if is_selected {
+                                paint_selection_bar(ui.painter(), row_rect);
+                            } else {
+                                ui.painter().line_segment(
+                                    [row_rect.left_bottom(), row_rect.right_bottom()],
+                                    Stroke::new(1.0_f32, HAIRLINE),
+                                );
+                            }
+                            let fg = if is_selected { INK_DARK } else { TEXT };
+                            let sub_fg = if is_selected { Color32::from_rgb(76, 56, 94) } else { DIM };
+
+                            let title = if entry.is_default {
+                                format!("{}  (Default)", entry.gamertag)
+                            } else {
+                                entry.gamertag.clone()
+                            };
+                            ui.painter().text(
+                                pos2(row_rect.left() + 14.0, row_rect.top() + 14.0),
+                                Align2::LEFT_CENTER,
+                                &title,
+                                FontId::proportional(14.5),
+                                fg,
+                            );
+                            let detail = if entry.files == 0 {
+                                "New game (no saves yet)".to_owned()
+                            } else {
+                                format!(
+                                    "{}  \u{00b7}  {} file{}",
+                                    entry.size_text,
+                                    entry.files,
+                                    if entry.files == 1 { "" } else { "s" }
+                                )
+                            };
+                            ui.painter().text(
+                                pos2(row_rect.left() + 14.0, row_rect.bottom() - 12.0),
+                                Align2::LEFT_CENTER,
+                                &detail,
+                                FontId::proportional(11.5),
+                                sub_fg,
+                            );
+
+                            let mut right_edge = row_rect.right() - 12.0;
+                            if is_active {
+                                let badge = Rect::from_center_size(
+                                    pos2(right_edge - 30.0, row_rect.center().y),
+                                    vec2(60.0, 20.0),
+                                );
+                                let badge_bg = if is_selected { ROSE_TOGGLE } else { rgba(246, 138, 178, 48) };
+                                let badge_fg = if is_selected { TEXT } else { ROSE };
+                                ui.painter().rect_filled(badge, CornerRadius::same(3), badge_bg);
+                                ui.painter().text(
+                                    badge.center(),
+                                    Align2::CENTER_CENTER,
+                                    "ACTIVE",
+                                    FontId::proportional(10.0),
+                                    badge_fg,
+                                );
+                                right_edge = badge.left() - 8.0;
+                            }
+
+                            let mut rename_clicked = false;
+                            if !entry.is_default {
+                                let rbtn = Rect::from_center_size(
+                                    pos2(right_edge - 32.0, row_rect.center().y),
+                                    vec2(64.0, 22.0),
+                                );
+                                let rresp = ui.interact(
+                                    rbtn,
+                                    egui::Id::new(("victory_picker_rename", idx)),
+                                    Sense::click(),
+                                );
+                                let rhot = rresp.hovered();
+                                let rbg = if rhot {
+                                    ROSE
+                                } else if is_selected {
+                                    rgba(34, 16, 52, 220)
+                                } else {
+                                    PANEL_DARK
+                                };
+                                let rfg = if rhot { INK_DARK } else { TEXT };
+                                ui.painter().rect_filled(rbtn, CornerRadius::same(3), rbg);
+                                ui.painter().rect_stroke(
+                                    rbtn,
+                                    CornerRadius::same(3),
+                                    Stroke::new(1.0_f32, if rhot { ROSE } else { BORDER_CRISP }),
+                                    StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    rbtn.center(),
+                                    Align2::CENTER_CENTER,
+                                    "RENAME",
+                                    FontId::proportional(9.5),
+                                    rfg,
+                                );
+                                if rresp.clicked() {
+                                    rename_clicked = true;
+                                    rename_target = Some(entry.name.clone());
+                                }
+                            }
+
+                            if resp.clicked() && !rename_clicked {
+                                clicked_idx = Some(idx);
+                            }
+                            ui.add_space(2.0);
+                        }
+                        if let Some(old_name) = rename_target {
+                            session.new_name = old_name.clone();
+                            session.mode = Mode::Rename { old_name };
+                            session.error = None;
+                            session.focus_input = true;
+                            return;
+                        }
+                        if let Some(idx) = clicked_idx {
+                            let chosen = session.entries[idx].name.clone();
+                            session.result = Some(PickerResult::Selected(chosen));
                             DONE.notify_all();
+                            return;
                         }
-                        Err(e) => {
-                            session.error = Some(e);
-                        }
-                    }
-                }
-            } else {
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    let mut clicked_idx: Option<usize> = None;
-                    for (idx, entry) in session.entries.iter().enumerate() {
-                        let is_selected = session.selected == idx;
-                        let is_active = entry.name.eq_ignore_ascii_case(&session.active_name);
-                        let row_h = 46.0;
+
+                        // "+ NEW PROFILE" row at bottom of list
+                        ui.add_space(6.0);
+                        let new_idx = session.entries.len();
+                        let is_selected = session.selected == new_idx;
                         let (row_rect, resp) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                            ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
                         if resp.hovered() {
-                            session.selected = idx;
+                            session.selected = new_idx;
                         }
                         if is_selected {
                             paint_selection_bar(ui.painter(), row_rect);
                         } else {
-                            ui.painter().line_segment(
-                                [row_rect.left_bottom(), row_rect.right_bottom()],
-                                Stroke::new(1.0_f32, HAIRLINE),
+                            ui.painter().rect_filled(row_rect, CornerRadius::same(3), PANEL_DARK);
+                            ui.painter().rect_stroke(
+                                row_rect,
+                                CornerRadius::same(3),
+                                Stroke::new(1.0_f32, BORDER_CRISP),
+                                StrokeKind::Inside,
                             );
                         }
-                        let fg = if is_selected { INK_DARK } else { TEXT };
-                        let sub_fg = if is_selected { Color32::from_rgb(76, 56, 94) } else { DIM };
-
-                        let title = if entry.is_default {
-                            format!("{}  (Default)", entry.gamertag)
-                        } else {
-                            entry.gamertag.clone()
-                        };
                         ui.painter().text(
-                            pos2(row_rect.left() + 14.0, row_rect.top() + 14.0),
-                            Align2::LEFT_CENTER,
-                            &title,
-                            FontId::proportional(14.5),
-                            fg,
+                            row_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "+  CREATE NEW PROFILE",
+                            FontId::proportional(12.5),
+                            if is_selected { INK_DARK } else { TEAL },
                         );
-                        let detail = if entry.files == 0 {
-                            "New game (no saves yet)".to_owned()
-                        } else {
-                            format!(
-                                "{}  \u{00b7}  {} file{}",
-                                entry.size_text,
-                                entry.files,
-                                if entry.files == 1 { "" } else { "s" }
-                            )
-                        };
-                        ui.painter().text(
-                            pos2(row_rect.left() + 14.0, row_rect.bottom() - 12.0),
-                            Align2::LEFT_CENTER,
-                            &detail,
-                            FontId::proportional(11.5),
-                            sub_fg,
-                        );
-
-                        if is_active {
-                            let badge = Rect::from_center_size(
-                                pos2(row_rect.right() - 42.0, row_rect.center().y),
-                                vec2(60.0, 20.0),
-                            );
-                            let badge_bg = if is_selected { ROSE_TOGGLE } else { rgba(246, 138, 178, 48) };
-                            let badge_fg = if is_selected { TEXT } else { ROSE };
-                            ui.painter().rect_filled(badge, CornerRadius::same(3), badge_bg);
-                            ui.painter().text(
-                                badge.center(),
-                                Align2::CENTER_CENTER,
-                                "ACTIVE",
-                                FontId::proportional(10.0),
-                                badge_fg,
-                            );
-                        }
                         if resp.clicked() {
-                            clicked_idx = Some(idx);
+                            session.mode = Mode::Create;
+                            session.new_name.clear();
+                            session.error = None;
+                            session.focus_input = true;
                         }
-                        ui.add_space(2.0);
-                    }
-                    if let Some(idx) = clicked_idx {
-                        let chosen = session.entries[idx].name.clone();
-                        session.result = Some(PickerResult::Selected(chosen));
-                        DONE.notify_all();
-                        return;
-                    }
-
-                    // "+ NEW PROFILE" row at bottom of list
-                    ui.add_space(6.0);
-                    let new_idx = session.entries.len();
-                    let is_selected = session.selected == new_idx;
-                    let (row_rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-                    if resp.hovered() {
-                        session.selected = new_idx;
-                    }
-                    if is_selected {
-                        paint_selection_bar(ui.painter(), row_rect);
-                    } else {
-                        ui.painter().rect_filled(row_rect, CornerRadius::same(3), PANEL_DARK);
-                        ui.painter().rect_stroke(
-                            row_rect,
-                            CornerRadius::same(3),
-                            Stroke::new(1.0_f32, BORDER_CRISP),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    ui.painter().text(
-                        row_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "+  CREATE NEW PROFILE",
-                        FontId::proportional(12.5),
-                        if is_selected { INK_DARK } else { TEAL },
-                    );
-                    if resp.clicked() {
-                        session.creating = true;
-                        session.new_name.clear();
-                        session.error = None;
-                        session.focus_input = true;
-                    }
-                });
+                    });
+                }
             }
 
             ui.add_space(12.0);
@@ -544,16 +687,26 @@ pub(crate) fn draw(ctx: &egui::Context) {
             ui.painter().line_segment([sep2.left_center(), sep2.right_center()], Stroke::new(1.0_f32, HAIRLINE));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if session.creating {
-                        "[Enter] Create   \u{00b7}   [Esc / B] Back"
-                    } else {
+                let can_rename_sel = session
+                    .entries
+                    .get(session.selected)
+                    .is_some_and(|e| !e.is_default);
+                let hint = match &session.mode {
+                    Mode::Create => "[Enter] Create   \u{00b7}   [Esc / B] Back",
+                    Mode::Rename { .. } => "[Enter] Rename   \u{00b7}   [Esc / B] Back",
+                    Mode::List if can_rename_sel => {
+                        "[\u{2191}\u{2193} / D-Pad] Move   \u{00b7}   [Enter / A] Select   \u{00b7}   [F2] Rename"
+                    }
+                    Mode::List => {
                         "[\u{2191}\u{2193} / D-Pad] Move   \u{00b7}   [Enter / A] Select   \u{00b7}   [Esc / B] Cancel"
-                    })
-                    .font(FontId::proportional(11.0))
-                    .color(DIM),
+                    }
+                };
+                ui.label(
+                    RichText::new(hint)
+                        .font(FontId::proportional(11.0))
+                        .color(DIM),
                 );
-                if !session.creating {
+                if session.mode == Mode::List {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let cancel_btn = egui::Button::new(
                             RichText::new("CANCEL").font(FontId::proportional(11.0)).strong().color(SUBTEXT),
@@ -593,11 +746,14 @@ mod tests {
                 files: 0,
             },
         ];
-        assert!(validate_inline_name("", &entries).is_err());
-        assert!(validate_inline_name("default", &entries).is_err());
-        assert!(validate_inline_name("Player", &entries).is_err());
-        assert!(validate_inline_name("testing", &entries).is_err());
-        assert!(validate_inline_name("../bad", &entries).is_err());
-        assert_eq!(validate_inline_name("  Story Run  ", &entries).unwrap(), "Story Run");
+        assert!(validate_inline_name("", &entries, None).is_err());
+        assert!(validate_inline_name("default", &entries, None).is_err());
+        assert!(validate_inline_name("Player", &entries, None).is_err());
+        assert!(validate_inline_name("testing", &entries, None).is_err());
+        assert!(validate_inline_name("../bad", &entries, None).is_err());
+        assert_eq!(validate_inline_name("  Story Run  ", &entries, None).unwrap(), "Story Run");
+        // Renaming "Testing" allows case-only rename while still blocking reserved names.
+        assert_eq!(validate_inline_name("testing", &entries, Some("Testing")).unwrap(), "testing");
+        assert!(validate_inline_name("Default", &entries, Some("Testing")).is_err());
     }
 }

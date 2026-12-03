@@ -155,6 +155,7 @@ pub(super) fn prompt(
     existing: Vec<String>,
     copy_label: Option<&str>,
     copy_default: bool,
+    ok_label: &str,
 ) -> Option<PromptResult> {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     let class = wide("ReVIctoryProfilePrompt");
@@ -273,7 +274,7 @@ pub(super) fn prompt(
         let ok_btn = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
-            wide("Create").as_ptr(),
+            wide(ok_label).as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             w - 220,
             btn_y,

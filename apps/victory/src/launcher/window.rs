@@ -159,6 +159,7 @@ enum What {
     SaveProfile,
     ProfileNew,
     ProfileDuplicate,
+    ProfileRename,
     ProfileDelete,
     ProfileFolder,
     Prepare,
@@ -212,7 +213,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 44] = [
+const WIDGETS: [Widget; 45] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, output resolution, ultrawide, and display options.", at: [429, 12, 116, 28] },
@@ -249,10 +250,11 @@ const WIDGETS: [Widget; 44] = [
     // --- Game & Tools tab ---
     button(What::Browse, Scope::Tab(Tab::Tools), "BROWSE", [572, 84, 110, 36], "Where the game is. Found by itself if this program is in the game's folder."),
     tools_row(What::SaveProfile, Kind::Step, "Save profile", 158, "Separate save-game profiles for playthroughs and testing. Default keeps your existing saves untouched; also switchable in-game via Account Picker (Y)."),
-    button(What::ProfileNew, Scope::Tab(Tab::Tools), "NEW PROFILE", [42, 200, 154, 34], "Creates a new isolated save profile (empty for a fresh save, or copied from the active profile)."),
-    button(What::ProfileDuplicate, Scope::Tab(Tab::Tools), "DUPLICATE", [204, 200, 154, 34], "Copies the active profile's saves into a new profile so you can test or branch safely."),
-    button(What::ProfileDelete, Scope::Tab(Tab::Tools), "DELETE", [366, 200, 154, 34], "Deletes the selected custom save profile. The Default profile is protected and cannot be deleted."),
-    button(What::ProfileFolder, Scope::Tab(Tab::Tools), "OPEN FOLDER", [528, 200, 154, 34], "Opens the active save profile's folder in Explorer."),
+    button(What::ProfileNew, Scope::Tab(Tab::Tools), "NEW PROFILE", [42, 200, 122, 34], "Creates a new isolated save profile (empty for a fresh save, or copied from the active profile)."),
+    button(What::ProfileDuplicate, Scope::Tab(Tab::Tools), "DUPLICATE", [171, 200, 122, 34], "Copies the active profile's saves into a new profile so you can test or branch safely."),
+    button(What::ProfileRename, Scope::Tab(Tab::Tools), "RENAME", [300, 200, 122, 34], "Renames the selected custom save profile without losing its saves. The Default profile is protected."),
+    button(What::ProfileDelete, Scope::Tab(Tab::Tools), "DELETE", [429, 200, 122, 34], "Deletes the selected custom save profile. The Default profile is protected and cannot be deleted."),
+    button(What::ProfileFolder, Scope::Tab(Tab::Tools), "OPEN FOLDER", [558, 200, 124, 34], "Opens the active save profile's folder in Explorer."),
     tools_row(What::Prepare, Kind::Switch, "Translate and warm before playing", 272, "Does both before every start. Quick when there is nothing new."),
     tools_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 310, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
     button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 388, 204, 38], "Translates the game's shaders ahead of time. Once after each update; may take a while."),
@@ -593,7 +595,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::Threads => c.fast,
         What::GpuSelect => !BUSY.load(Ordering::Acquire),
         What::SaveProfile | What::ProfileNew | What::ProfileDuplicate => !BUSY.load(Ordering::Acquire),
-        What::ProfileDelete => !BUSY.load(Ordering::Acquire) && !profiles::is_default_name(&c.save_profile),
+        What::ProfileRename | What::ProfileDelete => !BUSY.load(Ordering::Acquire) && !profiles::is_default_name(&c.save_profile),
         What::Play => (!BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking)) || has_progress,
         What::Shaders | What::Warm | What::WarmAll => !BUSY.load(Ordering::Acquire),
         _ => true,
@@ -1218,7 +1220,12 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             meta.push(("DETECTED CPUS", format!("{cpus} logical threads"), SUBTEXT));
             meta.push(("ACTIVE POOL", if s.choices.fast { format!("{thin} thin \u{00b7} {wide} wide") } else { "Safe mode (default)".into() }, if s.choices.fast { TEAL } else { DIM }));
         }
-        What::SaveProfile | What::ProfileNew | What::ProfileDuplicate | What::ProfileDelete | What::ProfileFolder => {
+        What::SaveProfile
+        | What::ProfileNew
+        | What::ProfileDuplicate
+        | What::ProfileRename
+        | What::ProfileDelete
+        | What::ProfileFolder => {
             if let Some(p) = active_profile(&s.choices, &s.profiles) {
                 meta.push(("ACTIVE PROFILE", p.name.clone(), if p.is_default { TEAL } else { ROSE }));
                 meta.push(("IN-GAME NAME", p.gamertag.clone(), INK));
@@ -2197,6 +2204,7 @@ fn create_save_profile(window: HWND, duplicate: bool) {
         existing,
         copy_label.as_deref(),
         copy_default,
+        "Create",
     ) else {
         return;
     };
@@ -2211,6 +2219,59 @@ fn create_save_profile(window: HWND, duplicate: bool) {
                 } else {
                     format!("Created empty save profile \"{}\".", created.name)
                 };
+                s.choices.clone()
+            });
+            refresh_profiles(window);
+            if let Some(c) = saved {
+                let _ = keep(&c);
+            }
+        }
+        Err(e) => say(window, &e),
+    }
+}
+
+fn rename_save_profile(window: HWND) {
+    let Some(title_dir) = require_title_data_dir(window) else { return };
+    let (active_name, existing) = with(|s| {
+        let active = profiles::display_name(&s.choices.save_profile);
+        let others: Vec<String> = s
+            .profiles
+            .iter()
+            .filter(|p| !p.name.eq_ignore_ascii_case(&active))
+            .map(|p| p.name.clone())
+            .collect();
+        (active, others)
+    })
+    .unwrap_or_else(|| (profiles::DEFAULT_NAME.to_owned(), Vec::new()));
+
+    if profiles::is_default_name(&active_name) {
+        say(window, "The Default profile is protected and cannot be renamed.");
+        return;
+    }
+
+    let subtitle = format!("Enter a new name for save profile \"{active_name}\":");
+    let Some(res) = profile_dialog::prompt(
+        window,
+        "Rename Save Profile",
+        &subtitle,
+        &active_name,
+        existing,
+        None,
+        false,
+        "Rename",
+    ) else {
+        return;
+    };
+
+    if res.name == active_name {
+        return;
+    }
+
+    match profiles::rename(&title_dir, &active_name, &res.name) {
+        Result::Ok(renamed) => {
+            let saved = with(|s| {
+                s.choices.save_profile = renamed.name.clone();
+                s.status = format!("Renamed save profile \"{active_name}\" to \"{}\".", renamed.name);
                 s.choices.clone()
             });
             refresh_profiles(window);
@@ -2292,6 +2353,10 @@ fn act(window: HWND, what: What) {
         }
         What::ProfileDuplicate => {
             create_save_profile(window, true);
+            return;
+        }
+        What::ProfileRename => {
+            rename_save_profile(window);
             return;
         }
         What::ProfileDelete => {

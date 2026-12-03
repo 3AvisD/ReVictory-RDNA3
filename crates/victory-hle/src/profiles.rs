@@ -222,6 +222,60 @@ pub fn create(
     Ok(inspect(&name, false, dst))
 }
 
+/// Renames an existing custom save profile without losing its saves.
+/// Refuses to rename `"Default"`.
+pub fn rename(
+    title_data_dir: &Path,
+    old_name: &str,
+    new_raw_name: &str,
+) -> Result<ProfileInfo, String> {
+    if is_default_name(old_name) {
+        return Err("The Default profile cannot be renamed.".to_owned());
+    }
+    let old_clean = validate_name(old_name)?;
+    let new_clean = validate_name(new_raw_name)?;
+
+    let existing = list(title_data_dir);
+    let Some(current) = existing
+        .iter()
+        .find(|p| !p.is_default && p.name.eq_ignore_ascii_case(&old_clean))
+    else {
+        return Err(format!("Profile \"{old_clean}\" does not exist."));
+    };
+
+    let profiles_root = title_data_dir.join(PROFILES_SUBDIR);
+    let src = profiles_root.join(&current.name);
+    let dst = profiles_root.join(&new_clean);
+
+    if current.name == new_clean {
+        return Ok(inspect(&new_clean, false, src));
+    }
+
+    if current.name.eq_ignore_ascii_case(&new_clean) {
+        // Case-only rename on case-insensitive filesystems (NTFS): bounce through
+        // a temporary sibling name so the directory casing updates cleanly.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = profiles_root.join(format!(".rename-tmp-{}-{stamp}", std::process::id()));
+        std::fs::rename(&src, &tmp)
+            .map_err(|e| format!("Could not rename profile \"{}\": {e}", current.name))?;
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::rename(&tmp, &src);
+            return Err(format!("Could not rename profile \"{}\" to \"{new_clean}\": {e}", current.name));
+        }
+        return Ok(inspect(&new_clean, false, dst));
+    }
+
+    if existing.iter().any(|p| p.name.eq_ignore_ascii_case(&new_clean)) {
+        return Err(format!("A profile named \"{new_clean}\" already exists."));
+    }
+
+    std::fs::rename(&src, &dst)
+        .map_err(|e| format!("Could not rename profile \"{}\" to \"{new_clean}\": {e}", current.name))?;
+    Ok(inspect(&new_clean, false, dst))
+}
+
 /// Deletes a custom save profile. Refuses to delete `"Default"`.
 pub fn delete(title_data_dir: &Path, name: &str) -> Result<(), String> {
     if is_default_name(name) {
@@ -403,6 +457,45 @@ mod tests {
         assert_eq!(std::fs::read(&legacy_file).unwrap(), b"main-progress");
         let remaining: Vec<String> = list(&title_dir).into_iter().map(|p| p.name).collect();
         assert_eq!(remaining, vec!["Default", "Story Copy"]);
+    }
+
+    #[test]
+    fn rename_profile_preserves_saves_and_supports_case_only_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let title_dir = tmp.path().join("7952987A");
+        let save_file = title_dir.join("saves/0009000000000001/scid/slot1/save.dat");
+        std::fs::create_dir_all(save_file.parent().unwrap()).unwrap();
+        std::fs::write(&save_file, b"story-data").unwrap();
+
+        create(&title_dir, "testing", Some("Default")).unwrap();
+        create(&title_dir, "Other", None).unwrap();
+
+        // Cannot rename Default or collide with another profile
+        assert!(rename(&title_dir, "Default", "Main").is_err());
+        assert!(rename(&title_dir, "", "Main").is_err());
+        assert!(rename(&title_dir, "testing", "other").is_err());
+        assert!(rename(&title_dir, "testing", "Player").is_err());
+
+        // Case-only rename updates casing and preserves save data
+        let cased = rename(&title_dir, "testing", "Testing").unwrap();
+        assert_eq!(cased.name, "Testing");
+        assert_eq!(cased.files, 1);
+        assert_eq!(
+            std::fs::read(cased.saves_dir.join("0009000000000001/scid/slot1/save.dat")).unwrap(),
+            b"story-data"
+        );
+
+        // Full rename moves folder cleanly and preserves save data
+        let moved = rename(&title_dir, "Testing", "Main Playthrough").unwrap();
+        assert_eq!(moved.name, "Main Playthrough");
+        assert_eq!(moved.gamertag, "Main Playthrough");
+        assert_eq!(moved.files, 1);
+        assert_eq!(
+            std::fs::read(moved.saves_dir.join("0009000000000001/scid/slot1/save.dat")).unwrap(),
+            b"story-data"
+        );
+        let names: Vec<String> = list(&title_dir).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, vec!["Default", "Main Playthrough", "Other"]);
     }
 
     #[test]

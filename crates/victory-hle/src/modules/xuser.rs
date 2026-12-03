@@ -393,6 +393,27 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
                             }
                         }
                     }
+                    victory_gpu::overlay::picker::PickerResult::Rename { old_name, new_name } => {
+                        match profiles::rename(&title_data, &old_name, &new_name) {
+                            Ok(renamed) => {
+                                let handle = activate_profile(&title_data, &renamed.name);
+                                worker_ctx.chosen.store(handle as usize, Ordering::Release);
+                                xasync::XAsyncComplete(
+                                    block_addr as *mut AsyncBlock,
+                                    S_OK,
+                                    size_of::<Handle>(),
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "XUser account picker failed to rename profile");
+                                xasync::XAsyncComplete(
+                                    block_addr as *mut AsyncBlock,
+                                    xasync::E_ABORT,
+                                    0,
+                                );
+                            }
+                        }
+                    }
                     victory_gpu::overlay::picker::PickerResult::Cancelled => {
                         xasync::XAsyncComplete(block_addr as *mut AsyncBlock, xasync::E_ABORT, 0);
                     }

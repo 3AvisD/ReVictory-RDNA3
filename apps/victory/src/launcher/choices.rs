@@ -67,11 +67,9 @@ const GPU_OPT: Set = &[
     ("VICTORY_POOL_BLOCK_MB", "16"),
     ("VICTORY_RIPE_BLOCKS", "4"),
     ("VICTORY_RECOMP", "2"),
-    ("VICTORY_THIN_SPLIT", "1"),
     ("VICTORY_BCPACK_FAST_BC7", "1"),
     ("VICTORY_WAVE32_RELAX", "1"),
     ("VICTORY_F32_DENORM", "ftz"),
-    ("VICTORY_LANE_CORE", "1"),
 ];
 const GPU_OPT_NO_RT: Set = &[("VICTORY_RT_PRESET", "nort")];
 /// NVIDIA compatibility overrides (`VICTORY_NVIDIA=1`, auto-enabled on NVIDIA

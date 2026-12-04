@@ -307,9 +307,8 @@ if ($GpuOpt) {
     $settings.VICTORY_JOIN_BORROW = '1'
     $settings.VICTORY_POOL_BLOCK_MB = '16'; $settings.VICTORY_RIPE_BLOCKS = '4'
     $settings.VICTORY_RECOMP = '2'
-    $settings.VICTORY_THIN_SPLIT = '1'; $settings.VICTORY_BCPACK_FAST_BC7 = '1'
+    $settings.VICTORY_BCPACK_FAST_BC7 = '1'
     $settings.VICTORY_WAVE32_RELAX = '1'; $settings.VICTORY_F32_DENORM = 'ftz'
-    $settings.VICTORY_LANE_CORE = '1'
     if (-not $RayTracing) { $settings.VICTORY_RT_PRESET = 'nort' }
 }
 if ($Nvidia) {

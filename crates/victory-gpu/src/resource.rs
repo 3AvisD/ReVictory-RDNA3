@@ -137,7 +137,7 @@ const TEXTURE_3D: u32 = 4;
 /// formats. The console adds 116/117 (10-bit float color), 118-120 (16-bit
 /// depth with 8-bit stencil, two planes: 3 bytes per texel), 189 (signed
 /// 10-bit color), 190 (two 4-bit channels) and 191 (24/8 color).
-pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
+pub fn element(format: u32) -> Option<(u64, u64)> {
     Some(match format {
         1..=4 => (16, 1),
         5..=8 => (12, 1),

@@ -4552,7 +4552,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
-pub(crate) mod awake;
+pub mod awake;
 mod card_steps;
 mod early;
 mod front;
@@ -5178,7 +5178,7 @@ impl Host {
                 ..Default::default()
             })?;
             #[cfg(feature = "diagnostics")]
-            name(&pso, || crate::replay::play::COMPARE.into());
+            name(&pso, || crate::replay::wire::COMPARE.into());
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],

@@ -27,7 +27,6 @@ NVIDIA GPU is detected.
 - [Ray tracing](#ray-tracing)
 - [Logs, profiles, captures and troubleshooting](#logs-profiles-captures-and-troubleshooting)
 - [How it works](#how-it-works)
-- [Documentation](#documentation)
 - [Credits](#credits) · [License](#license)
 
 ---
@@ -402,24 +401,21 @@ is in most busy places now, the frame rate stays the same.
 
 ## Streaming
 
-Two streaming implementations are built in, chosen once at start
-([docs/streaming-paths.md](docs/streaming-paths.md)):
+Two streaming implementations are built in, chosen once at start:
 
 - **Software page table (default).** On the console the title remaps 64 KiB memory
   pages while it streams. Doing that with Windows calls cost up to 2 ms per page and
   caused the freezes. This path keeps the remaps in a table of its own and maps a page
-  only when it is touched. One rule keeps every GPU copy and texture in step with what
-  the pages hold; it is written down in
-  [docs/xbox-api-notes.md](docs/xbox-api-notes.md) ("The soft page table's invariant").
-  Streaming requests are also served oldest batch first, which matches the order the
-  title retires them in.
+  only when it is touched, keeping every GPU copy and texture in step with what the
+  pages hold. Streaming requests are also served oldest batch first, which matches the
+  order the title retires them in.
 - **11:55 path (`-NoSoftPages`).** The streaming code of the 2026-11-27 11:55 build,
   which also streamed well without the table. It is kept as a fallback.
 
 ## Graphics memory
 
 The layer keeps a GPU copy of what the title streams in, so the card can fill up. The
-policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
+residency policy:
 
 1. **Evict above 85%** of the budget Windows reports, **load up to 93%**, and react when
    that budget changes. The gap is what lets textures load while others are let go.
@@ -440,9 +436,7 @@ them gives the game more room.
 
 `-RayTracing` turns on the title's own ray-traced lighting, reflections and global
 illumination. The console's acceleration structures are rebuilt and traversed in the
-layer ([docs/fork-ray-tracing.md](docs/fork-ray-tracing.md),
-[docs/ray-tracing-cost.md](docs/ray-tracing-cost.md)). It currently halves the frame
-rate.
+layer. It currently halves the frame rate.
 
 Without it, a stand-in fills in the indirect light and reflections the title would
 trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
@@ -483,7 +477,7 @@ list tests without requiring either compiler.
 version and settings, so an old build never picks up a new build's shaders or the
 other way round.
 
-**Frame captures** for the replayer ([docs/replay.md](docs/replay.md)):
+**Frame captures** for the replayer:
 
 1. Delete any old `D:\victory-captures\go`. Clear out old `capture-<n>` folders now, not
    while the game runs: each run makes its folder at launch and records shaders into it.
@@ -520,27 +514,6 @@ offline, DirectStorage, audio) and translates its graphics:
   writes reported to us, the frame-rate setting, the settings menu.
 - **Runtime services** (`crates/victory-hle`): memory and page mapping, DirectStorage,
   audio DSP, input, saves.
-- **The Xbox GDK** headers installed locally were used as the reference for the
-  console's API. Every constant, structure and function slot was compared against it,
-  and the results are recorded in [docs/xbox-api-notes.md](docs/xbox-api-notes.md).
-  Nothing from the GDK is in this repository.
-
-## Documentation
-
-| File | About |
-|---|---|
-| [docs/architecture.md](docs/architecture.md) | How the crates fit together |
-| [docs/streaming-paths.md](docs/streaming-paths.md) | The two streaming paths |
-| [docs/xbox-api-notes.md](docs/xbox-api-notes.md) | The GDK audits; the soft page table's invariant; residency |
-| [docs/replay.md](docs/replay.md) | Recording and replaying a frame |
-| [docs/card-time.md](docs/card-time.md) | Where the GPU's time goes |
-| [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md), [docs/ray-tracing-cost.md](docs/ray-tracing-cost.md) | Ray tracing and the lighting stand-in |
-| [docs/title-patch-candidates.md](docs/title-patch-candidates.md) | Title-side patches: done, measured, candidates |
-| [docs/title-menus.md](docs/title-menus.md) | The title's menus and settings |
-| [docs/shader-status.md](docs/shader-status.md) | Shader translation census |
-| [docs/findings.md](docs/findings.md) | What was learned on the RX 7900 XTX fork this one came from |
-| [docs/README-fxceless.md](docs/README-fxceless.md) | Upstream commands and debugging switches |
-| [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be in the repository |
 
 ## Repacks and third-party distributions
 
@@ -563,5 +536,6 @@ improvements adapted from the wider community (full commit attribution is preser
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered
-is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). Bundled third-party
+redistributables (`bin/fidelityfx-2.4.0/` and `bin/streamline/`) and format tables
+(`crates/victory-formats/src/bcpack-tables.bin`) remain under their respective terms.

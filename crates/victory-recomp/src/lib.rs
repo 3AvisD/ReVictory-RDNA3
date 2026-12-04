@@ -632,7 +632,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { render::apply(base, size, &mut pool) };
         applied.render_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [render]: {replaced} of 7 render-thread binding/clear/indirect functions replaced in Rust");
+            println!("surgical recomp [render]: {replaced} of 8 render-thread binding/clear/indirect functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [render]: active");
         }
     }
@@ -870,6 +870,7 @@ mod tests {
             ("vic_BindGraphicsDescriptorTables", render::BIND_GFX_TABLES_RVA, render::BIND_GFX_TABLES_PROLOGUE),
             ("vic_BindComputeDescriptorTables", render::BIND_CMP_TABLES_RVA, render::BIND_CMP_TABLES_PROLOGUE),
             ("vic_BindGraphicsDescriptorTablesAlt", render::BIND_GFX_TABLES_ALT_RVA, render::BIND_GFX_TABLES_ALT_PROLOGUE),
+            ("vic_BindDrawVertexStreams", render::BIND_DRAW_VERTEX_STREAMS_RVA, render::BIND_DRAW_VERTEX_STREAMS_PROLOGUE),
             ("vic_IndirectDrawDispatch", render::INDIRECT_DRAW_DISPATCH_RVA, render::INDIRECT_DRAW_DISPATCH_PROLOGUE),
             ("vic_IndirectDrawOffset", render::INDIRECT_DRAW_OFFSET_RVA, render::INDIRECT_DRAW_OFFSET_PROLOGUE),
             ("vic_LookupShaderParamSet", lookup::LOOKUP_SHADER_PARAM_RVA, lookup::LOOKUP_SHADER_PARAM_PROLOGUE),

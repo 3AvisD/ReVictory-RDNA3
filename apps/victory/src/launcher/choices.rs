@@ -43,7 +43,7 @@ const FAST: Set = &[
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
     ("VICTORY_ASYNC_ALIAS", "1"),
-    ("VICTORY_PIPELINE_WAIT_MS", "50"),
+    ("VICTORY_PIPELINE_WAIT_MS", "5"),
     ("VICTORY_PIPELINE_BOOK", "1"),
     ("VICTORY_DSTORAGE_PRIORITY", "below"),
     ("VICTORY_PICKED_WRITES", "2"),

@@ -22,6 +22,7 @@ fn main() {
     // The translator, what it is built from, and the form entries are kept in.
     let mut all = vec![
         crates.join("victory-shader/Cargo.toml"),
+        crates.join("victory-dxil/Cargo.toml"),
         here.join("src/shader_cache.rs"),
         root.join("Cargo.lock"),
         root.join("rust-toolchain.toml"),
@@ -29,6 +30,9 @@ fn main() {
     let source = crates.join("victory-shader/src");
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
+    let dxil_source = crates.join("victory-dxil/src");
+    println!("cargo:rerun-if-changed={}", dxil_source.display());
+    files(&dxil_source, &mut all);
     all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {

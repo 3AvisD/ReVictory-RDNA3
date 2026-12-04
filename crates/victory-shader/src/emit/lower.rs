@@ -2732,6 +2732,16 @@ impl<'a> Lower<'a> {
                 None => Some(self.handle((b, i), &src, false, (11, 0))?),
             }
         };
+        if sub.is_none()
+            && n > 1
+            && let Some(h) = h
+            && super::shader_opt() & victory_dxil::bitcode::opt::WIDE != 0
+        {
+            for (k, x) in self.raw_dwords(h, off, n).into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         let c = self.cur;
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
@@ -5453,8 +5463,9 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let form = legacy_mul_form();
+        let fm = crate::emit::fast_math();
         if form == LegacyMul::Plain {
-            return self.s.m.bin(c, Bin::Mul, a, b);
+            return self.s.m.bin_flags(c, Bin::Mul, a, b, fm);
         }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
@@ -5465,6 +5476,9 @@ impl<'a> Lower<'a> {
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+                if fm != 0 {
+                    self.s.m.set_flags(m, fm);
+                }
                 return m;
             }
             if form == LegacyMul::Data {
@@ -6032,7 +6046,7 @@ impl<'a> Lower<'a> {
             k => {
                 let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
                 let c = self.s.m.f32(factor.to_bits());
-                f = self.s.m.bin(self.cur, Bin::Mul, f, c);
+                f = self.s.m.bin_flags(self.cur, Bin::Mul, f, c, crate::emit::fast_math());
             }
         }
         if v.clamp {
@@ -8007,6 +8021,10 @@ impl<'a> Lower<'a> {
     /// `x = 0` are one dword out of the view and its first one, where one
     /// call from `x - 4` on would read both out of it.
     fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        self.raw_dwords_as(h, addr, count, false)
+    }
+
+    fn raw_dwords_as(&mut self, h: V, addr: V, count: u32, pure: bool) -> Vec<V> {
         let c = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
@@ -8023,6 +8041,9 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, a, u, mask, al],
             );
+            if pure && let V::Inst(id) = r {
+                self.s.m.pure_reads.insert(id);
+            }
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
                 out.push(self.as_int(x));
@@ -8226,7 +8247,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(h) = self.constants_raw(site, src)? {
-            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+            for (k, x) in self.raw_dwords_as(h, addr, count, true).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());

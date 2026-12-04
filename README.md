@@ -103,6 +103,12 @@ skipping just the startup intro with `-SkipIntro`).
 
 ## Quick start
 
+> **Before you start.** By following these steps you agree to use only copies of
+> the program that you obtained lawfully, and you confirm that you own or are
+> otherwise authorised to use the copy you point this build at. The project does
+> not help you obtain it and does not support unlawfully obtained copies. If
+> that is not the case, do not continue.
+
 1. **Get the code.**
 
    ```powershell
@@ -384,8 +390,7 @@ The layer keeps a GPU copy of what the title streams in, so the card can fill up
 policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
 
 1. **Evict above 85%** of the budget Windows reports, **load up to 93%**, and react when
-   that budget changes. The gap is what lets textures load while others are let go
-   (`VICTORY_VRAM_GAP`; `0`: both at 90%).
+   that budget changes. The gap is what lets textures load while others are let go.
 2. **Fewer detail levels** for new textures above 89%. Full detail returns once there
    is room again.
 3. **Small textures are still made** when the card is full, in the gaps of existing
@@ -393,7 +398,7 @@ policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
 4. **Idle textures are evicted** before anything is refused, and half-empty texture
    blocks are repacked so whole blocks can be released.
 5. **A slot never shows another texture's data, nor black.** It shows a neutral gray
-   until its own texture is ready (`VICTORY_WAIT_STANDIN`; textures of numbers rather
+   until its own texture is ready (textures of numbers rather
    than colors, such as depths and heights, read zero).
 
 Other programs using the GPU (browsers, chat apps) take from the same budget. Closing
@@ -493,6 +498,16 @@ offline, DirectStorage, audio) and translates its graphics:
 | [docs/findings.md](docs/findings.md) | What was learned on the RX 7900 XTX fork this one came from |
 | [docs/README-fxceless.md](docs/README-fxceless.md) | Upstream commands and debugging switches |
 | [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be in the repository |
+
+## Repacks and third-party distributions
+
+This project does not collaborate with, endorse or support groups that
+repackage it with proprietary code, assets, keys or cracks. A package that
+bundles any of those is not this project, and problems caused by one are out of
+scope. Do not ask for, link to or distribute such packages here.
+
+If you share a build, share this repository's source and let each user supply
+their own copy. Do not put proprietary files in a release archive.
 
 ## Credits
 

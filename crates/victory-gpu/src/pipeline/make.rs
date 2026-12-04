@@ -940,8 +940,8 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_loaded_blob_lifts_slow_worker_cap_only_under_nvidia_mode() {
-        assert_eq!(effective_slow_limit(4, false, true), 4);
+    fn loaded_blob_lifts_slow_worker_cap_for_all_vendors() {
+        assert_eq!(effective_slow_limit(4, false, true), usize::MAX);
         assert_eq!(effective_slow_limit(4, false, false), 4);
         assert_eq!(effective_slow_limit(4, true, false), 4);
         assert_eq!(effective_slow_limit(4, true, true), usize::MAX);

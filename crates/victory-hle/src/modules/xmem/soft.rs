@@ -598,7 +598,6 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
     let began = std::time::Instant::now();
     settle_ahead(&slices);
     waited(2, began);
-    let _busy = super::Busy::begin();
     let began = std::time::Instant::now();
     let mut physical = super::physical();
     waited(0, began);
@@ -929,7 +928,6 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
     }
     count(2, 1);
     let _costed = super::Costed::begin(None);
-    let _busy = super::Busy::begin();
     let mut physical = super::physical();
     let changing = victory_gpu::title_memory_remapping();
     let mut ok = true;
@@ -982,7 +980,6 @@ pub(super) fn title_maps(wanted: &[(usize, usize)]) -> bool {
         victory_gpu::title_memory_streamed(at, PAGE);
     }
     let _costed = super::Costed::begin(Some(wanted.len()));
-    let _busy = super::Busy::begin();
     let mut physical = super::physical();
     let changing = victory_gpu::title_memory_remapping();
     apply(&mut physical, slices);

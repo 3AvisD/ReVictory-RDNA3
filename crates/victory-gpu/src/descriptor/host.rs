@@ -5293,10 +5293,7 @@ impl HostHeap {
                     // overwriting `views.heap` from slot 0.
                     pending.flush();
                     let made = std::mem::take(&mut views.made);
-                    let templates = std::mem::take(&mut views.templates);
-                    views.seen.clear();
-                    views.area_used = 0;
-                    crate::host::later(move || drop((made, templates)));
+                    crate::host::later(move || drop(made));
                     at = 0;
                 }
                 let twin = twinned(&view);

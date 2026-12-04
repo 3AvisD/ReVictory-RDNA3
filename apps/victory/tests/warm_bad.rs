@@ -13,8 +13,7 @@ fn run_warm(root: &Path, cache: &Path, extra_env: &[(&str, &str)], args: &[&str]
         .env_remove("VICTORY_WAVE_WIDE")
         .env("VICTORY_CACHE_DIR", cache)
         .env("VICTORY_DATA_DIR", root.join("data"))
-        // Keep fingerprint computation deterministic without probing a host GPU.
-        .env("VICTORY_D3D12_ADAPTER", u32::MAX.to_string())
+        .env_remove("VICTORY_D3D12_ADAPTER")
         .env("VICTORY_D3D12_WARP", "0")
         .args(["warm", "--jobs", "1"])
         .args(args);

@@ -10,7 +10,10 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         if path.is_dir() {
             files(&path, out);
         } else {
-            out.push(path);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "tests.rs" && !name.ends_with("_tests.rs") {
+                out.push(path);
+            }
         }
     }
 }

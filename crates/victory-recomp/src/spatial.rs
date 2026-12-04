@@ -41,6 +41,7 @@ pub struct SpatialGrid {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
 unsafe fn spatial_radius_cull_avx512(
     out_indices: *mut u32,
     out_dist_sq: *mut f32,

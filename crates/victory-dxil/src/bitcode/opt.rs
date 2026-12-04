@@ -762,15 +762,9 @@ impl Module {
             Op::Select(_, _, m) if self.legacy.contains(&(i as u32)) && self.normalised(*m, nf) => false,
             Op::Select(cond, a, b) => {
                 let (ba, bb) = (bad(*a), bad(*b));
-                if !ba && !bb {
-                    false
-                } else if ba && !bb && self.select_branch_guarded(*cond, true, *a, nf) {
-                    false
-                } else if !ba && bb && self.select_branch_guarded(*cond, false, *b, nf) {
-                    false
-                } else {
-                    true
-                }
+                !((!ba && !bb)
+                    || (ba && !bb && self.select_branch_guarded(*cond, true, *a, nf))
+                    || (!ba && bb && self.select_branch_guarded(*cond, false, *b, nf)))
             }
             Op::Phi(incoming) => incoming.is_empty() || incoming.iter().any(|&(x, _)| bad(x)),
             Op::Extract(x, _) => {

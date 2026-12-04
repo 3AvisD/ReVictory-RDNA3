@@ -1479,12 +1479,12 @@ fn handed_ms() -> u64 {
 }
 
 /// Milliseconds of a piece of the texture pass beside the lists
-/// (`VICTORY_HEAP_TEXTURES_PIECE_MS`, 32): the heap is held for that long,
+/// (`VICTORY_HEAP_TEXTURES_PIECE_MS`, 4): the heap is held for that long,
 /// and a list that runs the pass itself waits at most that.
 fn piece_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        std::env::var("VICTORY_HEAP_TEXTURES_PIECE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32).max(1)
+        std::env::var("VICTORY_HEAP_TEXTURES_PIECE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4).max(1)
     })
 }
 

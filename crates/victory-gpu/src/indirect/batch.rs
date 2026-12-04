@@ -514,7 +514,7 @@ pub fn join_barriers() -> bool {
 /// held with others, [`join_barriers`]).
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
-pub fn record(
+pub(super) fn record(
     c: &Clamp,
     shape: Shape,
     l: &ID3D12GraphicsCommandList,

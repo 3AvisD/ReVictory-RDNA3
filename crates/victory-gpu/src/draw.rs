@@ -7755,10 +7755,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
-            // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            // a texture the host writes: either cast directly on the source
+            // texture (zero-copy via RelaxedFormatCasting), or copied on the
+            // host (title memory does not have what shaders wrote).
+            let direct = crate::resource::direct_alias_of(*resource as This);
+            let aliased = direct.is_some()
+                || crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let tracked = direct.unwrap_or(*resource as This);
             // (Its flags looked at under the resource's lock, without a new
             // reference to the copy.)
             if !aliased && crate::resource::host_copy_with(*resource as This, |t| t.flags() & 0x7 == 0) == Some(true) {
@@ -7772,7 +7776,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
                 crate::texture::upload_from(list, *resource as This, first);
             }
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            list.twin_use(tracked, false, false);
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -7782,7 +7786,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::ensure_state(list, tracked, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)

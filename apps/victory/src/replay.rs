@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use victory_hle::replay::play::{self, Options};
+use victory_replay::play::{self, Options};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Timing {
@@ -92,10 +92,6 @@ pub(crate) struct Replay {
     /// (VICTORY_JOIN_CLAMP_BARRIERS).
     #[arg(long)]
     merge_clamp_barriers: bool,
-    /// Leave out a clamp's global UAV barrier where the title's barrier right
-    /// before it already ordered every shader write (VICTORY_CLAMP_COVERED_WAITS).
-    #[arg(long)]
-    drop_clamp_waits: bool,
     /// The reflections' stand-in (VICTORY_REFLECT_STANDIN) after each
     /// CS_TemporalResolve2_Opaque: <share>[,<most>[,<least>[,<outdoors>[,<skylit>]]]]
     /// (most 2, least 0; outdoors 1: views with sky or the title's own light out
@@ -435,7 +431,6 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         join_clamps: r.join_clamps,
         clamp_scan: r.clamp_scan,
         merge_clamp_barriers: r.merge_clamp_barriers,
-        drop_clamp_waits: r.drop_clamp_waits,
         reflect: r.reflect.as_deref().map(reflect_set).transpose()?,
         ambient_depth: r.ambient_depth,
         ambient: r.ambient.as_deref().map(ambient_set).transpose()?,
@@ -721,8 +716,16 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    if let Ok(host) = victory_shader::emit::host::Host::new(false) {
+        let (lanes, rdna) = host.translation_caps().unwrap_or((64, true));
+        victory_shader::emit::set_host_max_wave(lanes);
+        victory_shader::emit::set_host_rdna(rdna);
+        victory_shader::emit::set_host_nvidia(host.is_nvidia());
+        victory_shader::emit::set_host_native_fp16(host.native_fp16_supported());
+    } else {
+        victory_shader::emit::set_host_max_wave(64);
+        victory_shader::emit::set_host_rdna(true);
+    }
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();

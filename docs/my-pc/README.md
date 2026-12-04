@@ -215,8 +215,8 @@ What the runs say:
 | Run | What | Result |
 |---|---|---|
 | 10 | xmem's draw distance in settings.xml (`lodScale` 0.35, `smallCullThreshold` 2.5, `vehicleLodBias` 0.5), `VICTORY_CARD_AWAKE=0`, FSR Balanced | 23.4 / **26.9** / 32.6 fps; 7,420 draws a frame instead of about 9,300; card 96 % |
-| 11-12 | `VICTORY_SCRATCH_VRAM` off / on, standing at the spawn | 31.55 -> 30.8 ms a frame at the same 5,300-5,450 draws (-0.75 ms); **left off**: a Windows bugcheck 0x1A (0x404, a mapping deleted at the game's exit) came at the end of a later run with it on |
-| 13-14, A/B | `VICTORY_CLAMP_COVERED_WAITS` | in one run, 27 pairs of 5-second phases: -0.26 ms (+-0.19); off |
+| 11-12 | scratch-VRAM experiment (later removed upstream) off / on, standing at the spawn | 31.55 -> 30.8 ms a frame at the same 5,300-5,450 draws (-0.75 ms); **left off**: a Windows bugcheck 0x1A (0x404, a mapping deleted at the game's exit) came at the end of a later run with it on |
+| 13-14, A/B | clamp-covered-waits experiment (later removed upstream) | in one run, 27 pairs of 5-second phases: -0.26 ms (+-0.19); off |
 
 | 15-17 | FSR 3 (3.1.5) / FSR 4 Lite beta / AMD's FSR 4 (4.1.2), Balanced with frame generation, standing at the spawn | at 5,200-5,650 draws: medians **31.7 / 31.3 / 28.3 fps** (about 31.5 / 31.9 / 35.3 ms); card 96 / 97 / 99 %; the submitting thread 26.2 / 25.8 / 25.5 ms. AMD's FSR 4 costs the card about 3.8 ms a frame on RDNA 3; the Lite beta about what FSR 3 does |
 

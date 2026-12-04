@@ -25,16 +25,23 @@ yours struggles.
 
 ## What is different in this version
 
-- **DLSS 5 Neural Rendering & Super Resolution on AMD Radeon (RDNA 3)**: dedicated **DLSS 5** tab in the launcher and live **F1** in-game controls, powered by [RedDukeDev's DLSS 5 runtime](https://github.com/RedDukeDev/dlss5-nr-amd-custom) over ZLUDA/HIP. Pair **native AMD FSR (Super Resolution + Frame Generation)** with **Async DLSS 5 Neural Rendering** (in-frame with depth & motion-vector tracking and smooth frame blending), or opt into **DLSS 5 Super Resolution** and **DLSS Frame Generation**.
-- **The launcher starts with the RX 7000 settings**: FSR 3.1 *Balanced* with frame
-  generation, a 60 fps limit, smaller shadow maps, the card not kept "awake" (it is busy
-  anyway). Press *Play* and that is what you get.
-- **No more stutter from too many threads** on 8-core processors: *Auto* now picks 8 + 4
-  worker threads on processors with 16 threads or fewer.
-- **Ryzen X3D with one CCD (7800X3D, 9800X3D)**: the thread that feeds the graphics card
-  now gets the priority it was meant to have.
-- **32 GB PCs**: memory caches are sized for 32 GB automatically.
-- **A one-click script** for the game's own draw distance ([scripts/rx7000-settings.ps1](scripts/rx7000-settings.ps1)).
+Maintained by **VGLALALA** — built on **ReVIctory v0.5.0** with original **RDNA 3 (RX 7000)** and **Ryzen X3D (Zen 5 AVX-512 / BMI2)** optimizations beyond upstream:
+
+- **Original Reverse-Engineered AVX-512 Kernels (`victory-recomp`, 33 functions total)**:
+  - **NEW `vic_SpatialSegmentCullAvx2` (`+0x2987e60`)**: reverse-engineered from `game_scarlett_master.exe` (twin sister of `vic_SpatialRadiusCullAvx2`, sharing the 8 KiB AVX2 compress LUT at `+0x65f23a0`) and recompiled to **full 16-wide AVX-512** with hardware `_mm512_mask_compressstoreu_*` (zero LUT loads, zero `VPERMPS`, zero stores on culled chunks).
+  - **Upgraded `vic_ClearBoundDescriptorSlots` (`+0x4da9ec0`)**: upgraded from 256-bit AVX2 to **512-bit AVX-512** (`vptestmq` + bit-scan) scanning 64 bytes (8 pointers) per cycle with zero branches on empty cache lines.
+  - Full upstream surgical recompilation (`VICTORY_RECOMP=2`: descriptor table fillers, constant ring, Heap 0/2 explicit GPU-only readback classification, draw vertex stream binding, sync/MPMC/hash/LOD/radius cull).
+- **RDNA 3 Shader Compiler Optimizations (`victory-shader` + `victory-dxil`)**:
+  - **Fixed `VICTORY_WAVE32_RELAX=1` for RDNA 3 (`gfx1100`)**: previously, enabling Wave32 relaxation on AMD GPUs accidentally entered NVIDIA's two-wave split-LDS emulation branch (injecting extra `GroupMemoryBarrierWithGroupSync` barriers and LDS exchange!). Now on native Wave64 GPUs (RDNA 2/3/4), it relaxes **only zero-overhead intra-half shaders** to Wave32 — unlocking **RDNA 3 2× dual-issue VALU** — while keeping cross-half/LDS shaders on native hardware Wave64.
+  - **New Exact DXIL Optimizer Passes (`victory-dxil/src/bitcode/opt.rs`)**: `Sub(x,x)/Xor(x,x) -> 0`, redundant shift-mask elimination (`(x >> 16) & 0xFFFF -> x >> 16`), shift & `Xor`/`Sub` reassociation, negated-guard select canonicalization (`Select(Xor(c,1), t, f) -> Select(c, f, t)`), `v_cndmask` compare collapse (`Cmp(NE, Select(c,1,0), 0) -> c`), generalized `Bitcast(Select(c, Bitcast(f), const))` elimination, lossless `FpTrunc(FpExt(h)) -> h`, `IMax`/`IMin`/`UMax` + `Saturate`/`FAbs` constant folds, and bounded `FpTrunc`/`FpExt` finiteness proofs for `VICTORY_LEGACY_MUL=data` + `VICTORY_NATIVE_FP16=1`.
+  - Ships with `VICTORY_SHADER_OPT=255`, `VICTORY_NATIVE_FP16=1`, `VICTORY_FAST_MATH=1` (`nsz|arcp`), `VICTORY_F32_DENORM=ftz`, `VICTORY_WAVE32_RELAX=1`, and `VICTORY_LEGACY_MUL=data` enabled in **Extra GPU optimizations**.
+- **Parallel CPU & Memory Upgrades**:
+  - **PR #51 (`VICTORY_THIN_SPLIT=1`)**: splits giant ~1,500-draw direct command lists across translating threads (massive 1% / 0.1% low FPS boost).
+  - **PR #55 (`VICTORY_BCPACK_FAST_BC7=1`)**: BMI2 `pext` packed BC7 texture decoder.
+  - **PR #48** (BAR windows stay under VRAM residency line — fixes vanishing textures), **PR #41** (4 MiB root-view boundary fix — fixes black vehicle bodywork), **PR #50** (FSR Native AA 100% preset), and `VICTORY_LANE_CORE=1` (dedicated core pinning for `victory-submit` on single-CCD Ryzen X3D).
+- **DLSS 5 Neural Rendering on AMD Radeon (RDNA 3)**:
+  - Dedicated **Settings → DLSS 5 Neural** tab in the v0.5.0 Tactical Slate launcher and live **F1** in-game controls, powered by [RedDukeDev's DLSS 5 runtime](https://github.com/RedDukeDev/dlss5-nr-amd-custom) over ZLUDA/HIP.
+  - Uses **native AMD FSR** for Super Resolution and Frame Generation and **DLSS 5 exclusively for Neural Rendering** (in-frame HDR post-upscale with full depth, motion vectors, and exposure, an `IN_FRAME_SEEN` latch that prevents HDR↔SDR menu flicker, smooth 4-frame blending, and selectable **Default / Large / Small (Fastest)** network presets).
 
 ## What you need
 
@@ -172,10 +179,6 @@ You do not need to change anything: these are already the defaults.
 | Too bright or too reflective indoors | **F6**, or the *Lighting* page of **F1**; or add `;VICTORY_REFLECT_STANDIN=0` to *Launch overrides* |
 | Everything wrong after changing settings | Click **RESTORE DEFAULTS** in the launcher |
 | Something else | Click **Logs** in the launcher and look at `launcher-output.txt` |
-
-Switches marked experimental in the code (`VICTORY_SCRATCH_VRAM`, `VICTORY_CLAMP_COVERED_WAITS`)
-are off by default; leave them off. The first one is under suspicion for a Windows crash on
-the test PC.
 
 ## Building it yourself (advanced)
 

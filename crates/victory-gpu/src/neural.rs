@@ -157,6 +157,10 @@ pub struct Config {
     pub detail_strength: f32,
     /// Follow scene motion vectors in async mode.
     pub follow_motion: bool,
+    /// Network preset (`0` Default, `1` Large, `2` Small/Fast).
+    pub network_preset: i32,
+    /// Async cross-fade blend frames (`0..=8`, default `4`).
+    pub blend_frames: i32,
 }
 
 /// Latest status snapshot for the overlay UI.
@@ -206,6 +210,10 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 static CONFIG: OnceLock<Mutex<Config>> = OnceLock::new();
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
 static LAST_IN_FRAME: Mutex<Option<Instant>> = Mutex::new(None);
+/// Latched true once in-frame HDR post-upscale NR has run in this session.
+/// Prevents present-time SDR (`RGBA8`) fallback during pause/menu frames from
+/// thrashing the DLSS 5 runtime's HDR↔SDR encoding state and causing flicker.
+static IN_FRAME_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_STATUS: Mutex<Option<StatusSnapshot>> = Mutex::new(None);
 
 macro_rules! once {
@@ -254,12 +262,24 @@ fn config_cell() -> &'static Mutex<Config> {
             .ok()
             .or_else(|| crate::overlay::saved("dlss5_follow_motion"))
             .map_or(true, |v| v.trim() != "0");
+        let network_preset = std::env::var("VICTORY_DLSS5_PRESET")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .or_else(|| crate::overlay::saved("dlss5_preset").and_then(|v| v.trim().parse::<i32>().ok()))
+            .map_or(0, |v| v.clamp(0, 2));
+        let blend_frames = std::env::var("VICTORY_DLSS5_BLEND_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .or_else(|| crate::overlay::saved("dlss5_blend").and_then(|v| v.trim().parse::<i32>().ok()))
+            .map_or(4, |v| v.clamp(0, 8));
         Mutex::new(Config {
             scale,
             sync_mode,
             style,
             detail_strength,
             follow_motion,
+            network_preset,
+            blend_frames,
         })
     })
 }
@@ -278,6 +298,8 @@ pub fn set_config(cfg: Config) {
         style: cfg.style.clamp(0, 2),
         detail_strength: cfg.detail_strength.clamp(0.0, 2.0),
         follow_motion: cfg.follow_motion,
+        network_preset: cfg.network_preset.clamp(0, 2),
+        blend_frames: cfg.blend_frames.clamp(0, 8),
     };
     if *guard != next {
         *guard = next;
@@ -310,15 +332,18 @@ pub fn status() -> Option<StatusSnapshot> {
     LAST_STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Whether in-frame neural rendering has run recently (within the last 500 ms).
+/// Whether in-frame neural rendering has run in this session (suppresses
+/// present-time SDR fallback to avoid HDR↔SDR encoding thrash on pause/menus).
 pub(crate) fn in_frame_recent() -> bool {
-    LAST_IN_FRAME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+    IN_FRAME_SEEN.load(Relaxed)
+        || LAST_IN_FRAME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
 }
 
 fn note_in_frame() {
+    IN_FRAME_SEEN.store(true, Relaxed);
     *LAST_IN_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
@@ -348,11 +373,10 @@ fn build_settings(base: Settings, cfg: Config) -> Settings {
     s.style = cfg.style.clamp(0, 2);
     s.detail_strength = cfg.detail_strength.clamp(0.0, 2.0);
     s.follow_motion = i32::from(cfg.follow_motion);
-    // Smoothly cross-fade new async results over 4 frames by default to avoid
-    // visible flicker when the network finishes a new evaluation.
-    if !cfg.sync_mode && s.blend_frames == 0 {
-        s.blend_frames = 4;
-    }
+    s.network_preset = cfg.network_preset.clamp(0, 2);
+    // Smoothly cross-fade new async results to avoid visible flicker when the
+    // network finishes a new evaluation.
+    s.blend_frames = if cfg.sync_mode { 0 } else { cfg.blend_frames.clamp(0, 8) };
 
     if let Some(v) = env_f32("VICTORY_DLSS5_INTENSITY") {
         s.intensity = v.clamp(0.0, 1.0);
@@ -368,12 +392,6 @@ fn build_settings(base: Settings, cfg: Config) -> Settings {
     }
     if let Some(v) = env_i32("VICTORY_DLSS5_HISTORY") {
         s.network_history = i32::from(v != 0);
-    }
-    if let Some(v) = env_i32("VICTORY_DLSS5_BLEND_FRAMES") {
-        s.blend_frames = v.clamp(0, 8);
-    }
-    if let Some(v) = env_i32("VICTORY_DLSS5_PRESET") {
-        s.network_preset = v.clamp(0, 4);
     }
     s
 }

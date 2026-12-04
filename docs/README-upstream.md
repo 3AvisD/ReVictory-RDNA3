@@ -144,7 +144,7 @@ explained at the bottom; `Enter` plays, `Esc` closes.
 | **Performance** | The fast renderer, larger streaming limits and software page table (all recommended), the log |
 | **Safe settings**, **Defaults** | The first thing to try when something is wrong; everything as recommended |
 | **Translate**, **Warm used**, **Warm all** | Shaders and pipelines ahead of time, in a window of their own. **Translate and warm before playing** does the first two before every start |
-| **More** | Any other setting, `VICTORY_NAME=value` with `;` between several. These win over the rest |
+| **More** | Any other setting, `NAME=value` with `;` between several. These win over the rest |
 | **Logs** | Opens `%LOCALAPPDATA%\revictory\logs`. What the game's process printed is in `launcher-output.txt` there |
 
 The window hides while the game runs and comes back with its exit code. The FSR profile
@@ -183,7 +183,6 @@ Useful settings for `-More`:
 |---|---|
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped (`'16.667'` caps at 60); also live in the menu, which keeps it for later runs |
 | `VICTORY_FRAMEGEN_VERSION = '3'` | Frame generation by FSR 3.1 instead of FSR 4 |
-| `VICTORY_TEXTURES_AT_ONCE = '0'`, `VICTORY_MOVED_LEVELS = '0'`, `VICTORY_SWEEP_FIRST = '0'` | Turn off the fixes of 2026-11-29 (gray textures, late scene data), to compare |
 | `VICTORY_SUBMIT_PREP = '1'` | Experimental: work prepared when the title submits it. No gain measured yet |
 | `VICTORY_AMBIENT = '0'` | Turns off the lighting stand-in (the title's own indirect light only) |
 | `VICTORY_REFLECT_STANDIN = '0'` | Turns off the reflection stand-in |
@@ -333,8 +332,7 @@ The layer keeps a GPU copy of what the title streams in, so the card can fill up
 policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
 
 1. **Evict above 85%** of the budget Windows reports, **load up to 93%**, and react when
-   that budget changes. The gap is what lets textures load while others are let go
-   (`VICTORY_VRAM_GAP`; `0`: both at 90%).
+   that budget changes. The gap is what lets textures load while others are let go.
 2. **Fewer detail levels** for new textures above 89%. Full detail returns once there
    is room again.
 3. **Small textures are still made** when the card is full, in the gaps of existing
@@ -342,7 +340,7 @@ policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
 4. **Idle textures are evicted** before anything is refused, and half-empty texture
    blocks are repacked so whole blocks can be released.
 5. **A slot never shows another texture's data, nor black.** It shows a neutral gray
-   until its own texture is ready (`VICTORY_WAIT_STANDIN`; textures of numbers rather
+   until its own texture is ready (textures of numbers rather
    than colors, such as depths and heights, read zero).
 
 Other programs using the GPU (browsers, chat apps) take from the same budget. Closing

@@ -422,11 +422,12 @@ impl Default for MenuState {
 }
 
 /// The FSR profiles the menu offers for the next start: saved value, label.
-const FSR_PROFILES: [(&str, &str); 4] = [
+const FSR_PROFILES: [(&str, &str); 5] = [
     ("off", "Off (Native)"),
     ("quality", "Quality · 1440p"),
     ("balanced", "Balanced · 1270p"),
     ("performance", "Performance · 1080p"),
+    ("ultra-performance", "Ultra Perf · 720p"),
 ];
 const FSR_VERSIONS: [(&str, &str); 2] = [("3", "FSR 3.1"), ("4", "FSR 4 (auto)")];
 

@@ -470,6 +470,7 @@ fn upscaler_render_size(profile_idx: usize, (w, h): (u32, u32)) -> Option<(u32, 
         1 => 2.0 / 3.0,
         2 => 1.0 / 1.7,
         3 => 0.5,
+        4 => 1.0 / 3.0,
         _ => return None,
     };
     Some(((w as f32 * scale) as u32, (h as f32 * scale) as u32))
@@ -512,22 +513,35 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                         (1, Some((rw, rh))) => format!("Quality ({rw}\u{00d7}{rh})"),
                         (2, Some((rw, rh))) => format!("Balanced ({rw}\u{00d7}{rh})"),
                         (3, Some((rw, rh))) => format!("Performance ({rw}\u{00d7}{rh})"),
+                        (4, Some((rw, rh))) => format!("Ultra Performance ({rw}\u{00d7}{rh})"),
                         _ => (*fallback).to_owned(),
                     })
                     .collect();
                 (names, c.fsr.min(PROFILES.len() - 1))
             }
         }
-        What::FsrVersion => fixed(&["FSR 4", "FSR 3.1", "NVIDIA DLSS"], if c.dlss { 2 } else { usize::from(!c.fsr4) }),
-        What::FramegenVersion => fixed(
-            &["FSR 4", "FSR 3.1", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)"],
-            match c.dlss_fg {
-                2 => 2,
-                3 => 3,
-                4 => 4,
-                _ => usize::from(c.framegen_3),
-            },
-        ),
+        What::FsrVersion => {
+            if c.nvidia {
+                fixed(&["FSR 4", "FSR 3.1", "NVIDIA DLSS"], if c.dlss { 2 } else { usize::from(!c.fsr4) })
+            } else {
+                fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4))
+            }
+        }
+        What::FramegenVersion => {
+            if c.nvidia {
+                fixed(
+                    &["FSR 4", "FSR 3.1", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)"],
+                    match c.dlss_fg {
+                        2 => 2,
+                        3 => 3,
+                        4 => 4,
+                        _ => usize::from(c.framegen_3),
+                    },
+                )
+            } else {
+                fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3))
+            }
+        }
         What::Resolution => {
             let mut names: Vec<String> = OUTPUT_RESOLUTIONS
                 .iter()
@@ -628,8 +642,12 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
                 c.dlss = false;
                 c.fsr4 = false;
             }
-            _ => {
+            _ if c.nvidia => {
                 c.dlss = true;
+                c.fsr4 = false;
+            }
+            _ => {
+                c.dlss = false;
                 c.fsr4 = false;
             }
         },
@@ -642,12 +660,14 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
                 c.dlss_fg = 0;
                 c.framegen_3 = true;
             }
-            2..=4 => {
+            2..=4 if c.nvidia => {
                 c.dlss_fg = at as u8;
                 c.dlss = true;
                 c.fsr4 = false;
             }
-            _ => {}
+            _ => {
+                c.dlss_fg = 0;
+            }
         },
         What::Resolution => {
             if let Some((key, _)) = OUTPUT_RESOLUTIONS.get(at) {
@@ -1322,15 +1342,23 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         } else if !fsr_on {
             format!("Native / Game Upscaler{}", if s.choices.ray_tracing { " \u{00b7} Ray Tracing" } else { "" })
         } else {
-            let eng = if s.choices.dlss { "DLSS" } else if s.choices.fsr4 { "FSR 4" } else { "FSR 3.1" };
+            let eng = if s.choices.nvidia && s.choices.dlss {
+                "DLSS"
+            } else if s.choices.fsr4 {
+                "FSR 4"
+            } else {
+                "FSR 3.1"
+            };
             let tier = match s.choices.fsr {
                 1 => "Quality",
                 2 => "Balanced",
+                3 => "Performance",
+                4 => "Ultra Performance",
                 _ => "Performance",
             };
             let fg = if s.choices.framegen {
                 match s.choices.dlss_fg {
-                    2..=4 => format!(" \u{00b7} FG {}x", s.choices.dlss_fg),
+                    2..=4 if s.choices.nvidia => format!(" \u{00b7} FG {}x", s.choices.dlss_fg),
                     _ if s.choices.framegen_3 => " \u{00b7} FG 3.1".into(),
                     _ => " \u{00b7} Frame Gen".into(),
                 }
@@ -3335,6 +3363,19 @@ mod tests {
         assert_eq!(values(What::Resolution, &c).0.last().unwrap(), "3000x2000 (Custom)");
         c.cap = "20.000".into();
         assert_eq!(values(What::Cap, &c).0.last().unwrap(), "50 fps");
+        // AMD / non-NVIDIA hides NVIDIA DLSS and DLSS FG options; NVIDIA exposes both.
+        let amd = Choices::default_for(Some(GpuVendor::Amd));
+        assert_eq!(values(What::FsrVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
+        assert_eq!(values(What::FramegenVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
+        let nv = Choices::default_for(Some(GpuVendor::Nvidia));
+        assert_eq!(values(What::FsrVersion, &nv).0, vec!["FSR 4", "FSR 3.1", "NVIDIA DLSS"]);
+        assert_eq!(
+            values(What::FramegenVersion, &nv).0,
+            vec!["FSR 4", "FSR 3.1", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)"]
+        );
+        // Ultra Performance tier renders at 1/3 scale.
+        assert_eq!(upscaler_render_size(4, (3840, 2160)), Some((1280, 720)));
+        assert_eq!(upscaler_render_size(4, (5120, 2160)), Some((1706, 720)));
     }
 
     #[test]

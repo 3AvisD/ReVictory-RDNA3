@@ -25,6 +25,7 @@ yours struggles.
 
 ## What is different in this version
 
+- **DLSS 5 Neural Rendering & Super Resolution on AMD Radeon (RDNA 3)**: dedicated **DLSS 5** tab in the launcher and live **F1** in-game controls, powered by [RedDukeDev's DLSS 5 runtime](https://github.com/RedDukeDev/dlss5-nr-amd-custom) over ZLUDA/HIP. Pair **native AMD FSR (Super Resolution + Frame Generation)** with **Async DLSS 5 Neural Rendering** (in-frame with depth & motion-vector tracking and smooth frame blending), or opt into **DLSS 5 Super Resolution** and **DLSS Frame Generation**.
 - **The launcher starts with the RX 7000 settings**: FSR 3.1 *Balanced* with frame
   generation, a 60 fps limit, smaller shadow maps, the card not kept "awake" (it is busy
   anyway). Press *Play* and that is what you get.
@@ -116,6 +117,27 @@ Balanced with frame generation:
   folder to go back.
 - **FSR 3** is the default because it is fast and needs nothing extra.
 
+## DLSS 5 Neural Rendering (and optional DLSS 5 SR / DLSS-G)
+
+This build integrates NVIDIA's **DLSS 5 Neural Rendering** (`nvngx_dlssnr.dll`) — plus optional **DLSS 5 Super Resolution** (`nvngx_dlss.dll`) and **DLSS Frame Generation** (`nvngx_dlssg.dll`) — on AMD Radeon GPUs via [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom) (`dlss5nr_runtime.dll` over ZLUDA/HIP).
+
+### Recommended RX 7000 setup
+- **Super Resolution & Frame Generation**: **AMD FSR 3.1** (or **FSR 4 Lite**) + **AMD FSR Frame Generation** — 100% native Direct3D 12 with no ZLUDA/CPU sync stall.
+- **DLSS 5 Neural Rendering**: open the **DLSS 5** tab in the launcher (or press **F1** in-game):
+  - **Neural rendering scale**: **35%** or **50% (Balanced)**
+  - **Execution mode**: **Async (Low Cost)** — runs on a background thread with smooth 4-frame blending (~27–35 ms per evaluation on RX 7900 XTX)
+  - **Follow motion vectors**: **On** — runs in-frame post-upscale with full depth, motion vectors, and exposure before the HUD is drawn
+
+### How to set up the DLSS 5 runtime files
+1. Download the release package from [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom).
+2. Copy its `OptiScaler\dlss5nr` folder into your game folder as `dlss5nr` next to `victory.exe` (or point to `dlss5nr_runtime.dll` using **BROWSE** on the **DLSS 5** tab).
+3. Launch `victory.exe`, open the **DLSS 5** tab, verify the inspector shows **RUNTIME DLL: Found** and **DLSS NR DLL: nvngx_dlssnr.dll ready**, and enable **Neural rendering scale**.
+
+### Advanced environment switches
+- **DLSS 5 Neural Rendering**: `VICTORY_DLSS5=0.25..1.0`, `VICTORY_DLSS5_MODE=async|sync`, `VICTORY_DLSS5_STYLE=0|1|2`, `VICTORY_DLSS5_STRENGTH=0.0..2.0`, `VICTORY_DLSS5_FOLLOW_MOTION=0|1`, `VICTORY_DLSS5_BLEND_FRAMES=0..8`, `VICTORY_DLSS5_DIR=<path>`
+- **DLSS 5 Super Resolution** (experimental, replaces FSR via command-list split): `VICTORY_DLSS_SR=1` (or `j`/`k`/`l`/`m`), `VICTORY_DLSS_SR_PRESET=auto|j|k|l|m`, `VICTORY_DLSS_SR_SHARPNESS=0.0..1.0`
+- **DLSS Frame Generation** (experimental, replaces FSR FG): `VICTORY_DLSSG=1..5` (2x–6x), `VICTORY_DLSSG_DIR=<path>`
+
 ## In the game
 
 | Key | Does |
@@ -173,7 +195,7 @@ switches, how it works, ray tracing, tools) is in the original README,
 This version builds on [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) by
 ReTerryDavis, which builds on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak
 and the forks and people its README credits ([docs/README-upstream.md](docs/README-upstream.md#credits)).
-The RX 7000 tuning was made with [Claude Code](https://claude.com/claude-code); the title
+The RX 7000 tuning and DLSS 5 integration were maintained by **VGLALALA**; the DLSS 5 runtime bridge uses [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom) (MIT); the title
 watchdog switch is from [Leonida Continued](https://github.com/ProjectLeonida/mandy) (GPL-3.0).
 
 ## License

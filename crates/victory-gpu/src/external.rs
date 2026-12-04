@@ -69,6 +69,9 @@ pub fn finish_submitted() {
     crate::host::settle_for_fence();
 }
 
+/// A callback run directly on the host drawing queue at a command-list split.
+pub type QueueHook = crate::host::QueueHook;
+
 /// Runs `f` with the host list behind the title list `list` (open for
 /// recording); `None` without one. What `f` binds (descriptor heaps, root
 /// signatures, pipeline) is replaced before the list's next draw or
@@ -81,4 +84,30 @@ pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
         state.external_compute();
     });
     out
+}
+
+/// Like [`record`], with an optional queue-boundary split between `before` and
+/// `after`. If `before` returns `Some(hook)`, the host command list is closed
+/// with `hook` attached to run on the drawing queue right after it, a fresh
+/// host list is opened, and `after` records onto the new list.
+pub fn record_with_split<R>(
+    list: This,
+    before: impl FnOnce(&Recording<'_>) -> (R, Option<QueueHook>),
+    after: impl FnOnce(&Recording<'_>, &R),
+) -> Option<R> {
+    let list = crate::list::thin::for_external(list)?;
+    let mut first: Option<(R, Option<QueueHook>)> = None;
+    crate::list::with_state(list, |host, state| {
+        first = Some(before(&Recording(host)));
+        state.external_compute();
+    });
+    let (result, hook) = first?;
+    if let Some(hook) = hook {
+        let _ = crate::list::cut_after_external(list, hook);
+    }
+    crate::list::with_state(list, |host, state| {
+        after(&Recording(host), &result);
+        state.external_compute();
+    });
+    Some(result)
 }

@@ -336,7 +336,32 @@ const FSR_PROFILES: [(&str, &str); 4] = [
     ("balanced", "Balanced · 1270p"),
     ("performance", "Performance · 1080p"),
 ];
-const FSR_VERSIONS: [(&str, &str); 2] = [("3", "FSR 3.1"), ("4", "FSR 4 (auto)")];
+const FSR_VERSIONS: [(&str, &str); 3] = [("3", "FSR 3.1"), ("4", "FSR 4 (auto)"), ("5", "DLSS 5 SR")];
+#[cfg(windows)]
+const DLSS_SR_PRESETS: [(i32, &str, &str); 5] = [
+    (0, "auto", "Auto"),
+    (10, "j", "Preset J"),
+    (11, "k", "Preset K"),
+    (12, "l", "Preset L"),
+    (13, "m", "Preset M"),
+];
+#[cfg(windows)]
+const DLSS5_SCALES: [(f32, &str, &str); 6] = [
+    (0.0, "0", "Off"),
+    (0.25, "0.25", "25%"),
+    (0.35, "0.35", "35%"),
+    (0.50, "0.5", "50%"),
+    (0.75, "0.75", "75%"),
+    (1.00, "1.0", "100%"),
+];
+#[cfg(windows)]
+const DLSS5_STYLES: [(i32, &str, &str); 3] = [
+    (0, "0", "Default"),
+    (1, "1", "Natural"),
+    (2, "2", "Cinematic"),
+];
+#[cfg(windows)]
+const DLSS5_STRENGTHS: [f32; 7] = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00];
 
 /// What the saved settings say for the next start (`fsr_profile`,
 /// `fsr_version`), with the defaults (off, 3) for anything else.
@@ -1770,9 +1795,9 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
                 };
             }
 
-            // PC FSR Version inline stepper.
+            // PC Upscaler Backend / Version inline stepper.
             let ver_idx = FSR_VERSIONS.iter().position(|(k, _)| *k == picked.1).unwrap_or(0);
-            let ver_highlighted = setting_row(ui, state, "fsr.version", "FSR version", false, |ui, on_light| {
+            let ver_highlighted = setting_row(ui, state, "fsr.version", "Upscaler backend", false, |ui, on_light| {
                 let idx_lbl = format!("{} / {}", ver_idx + 1, FSR_VERSIONS.len());
                 let delta = gta_stepper(ui, FSR_VERSIONS[ver_idx].1, Some(&idx_lbl), on_light, false, true);
                 if delta != 0 {
@@ -1782,14 +1807,174 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
             });
             if ver_highlighted {
                 inspector = InspectorInfo {
-                    title: "FSR Version".to_owned(),
-                    body: "FSR 3.1, or FSR 4 where the graphics card has it. Changes at once in a run with the PC upscaler; a short hitch while it is made.".to_owned(),
+                    title: "Upscaler Backend".to_owned(),
+                    body: "FSR 3.1, FSR 4, or NVIDIA DLSS 5 Super Resolution (over ZLUDA via dlss5nr_runtime.dll). Changes live in a run with the PC upscaler; a short hitch while the network loads.".to_owned(),
                     meta: vec![
                         ("Selected".to_owned(), FSR_VERSIONS[ver_idx].1.to_owned(), TEXT),
-                        ("Variable".to_owned(), "VICTORY_FSR_VERSION".to_owned(), DIM),
+                        ("Variables".to_owned(), "VICTORY_FSR_VERSION, VICTORY_DLSS_SR".to_owned(), DIM),
                     ],
                     reset_entry: None,
                 };
+            }
+
+            #[cfg(windows)]
+            {
+                let sr_preset = crate::dlss_sr::preset();
+                let preset_idx = DLSS_SR_PRESETS.iter().position(|(p, _, _)| *p == sr_preset).unwrap_or(0);
+                let preset_highlighted = setting_row(
+                    ui,
+                    state,
+                    "dlss_sr.preset",
+                    "DLSS 5 SR preset",
+                    sr_preset != 0,
+                    |ui, on_light| {
+                        let idx_lbl = format!("{} / {}", preset_idx + 1, DLSS_SR_PRESETS.len());
+                        let delta = gta_stepper(ui, DLSS_SR_PRESETS[preset_idx].2, Some(&idx_lbl), on_light, false, true);
+                        if delta != 0 {
+                            let next = (preset_idx as i32 + delta).rem_euclid(DLSS_SR_PRESETS.len() as i32) as usize;
+                            let (p, key, _) = DLSS_SR_PRESETS[next];
+                            crate::dlss_sr::set_preset(p);
+                            super::save("dlss_sr_preset", key);
+                        }
+                    },
+                );
+                if preset_highlighted {
+                    inspector = InspectorInfo {
+                        title: "DLSS 5 Super Resolution Preset".to_owned(),
+                        body: "Selects the DLSS Super Resolution transformer render preset (Auto, J, K, L, or M). Applies immediately on the next frame when DLSS 5 SR is active.".to_owned(),
+                        meta: vec![
+                            ("Selected".to_owned(), DLSS_SR_PRESETS[preset_idx].2.to_owned(), TEXT),
+                            ("Variable".to_owned(), "VICTORY_DLSS_SR_PRESET".to_owned(), DIM),
+                        ],
+                        reset_entry: None,
+                    };
+                }
+
+                section_heading(ui, "DLSS 5 NEURAL RENDERING");
+                let mut nr_cfg = crate::neural::config();
+                let orig_nr_cfg = nr_cfg;
+
+                let scale_idx = DLSS5_SCALES
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| (a.0 - nr_cfg.scale).abs().total_cmp(&(b.0 - nr_cfg.scale).abs()))
+                    .map_or(0, |(i, _)| i);
+                let scale_hl = setting_row(ui, state, "dlss5.scale", "Neural rendering scale", nr_cfg.scale > 0.0, |ui, on_light| {
+                    let idx_lbl = format!("{} / {}", scale_idx + 1, DLSS5_SCALES.len());
+                    let delta = gta_stepper(ui, DLSS5_SCALES[scale_idx].2, Some(&idx_lbl), on_light, false, true);
+                    if delta != 0 {
+                        let next = (scale_idx as i32 + delta).rem_euclid(DLSS5_SCALES.len() as i32) as usize;
+                        nr_cfg.scale = DLSS5_SCALES[next].0;
+                        super::save("dlss5_scale", DLSS5_SCALES[next].1);
+                    }
+                });
+                if scale_hl {
+                    inspector = InspectorInfo {
+                        title: "DLSS 5 Neural Rendering Scale".to_owned(),
+                        body: "Network resolution as a fraction of the output frame (Off, or 25%–100%). Runs in-frame post-upscale with depth and motion vectors when the PC upscaler is active.".to_owned(),
+                        meta: vec![
+                            ("Selected".to_owned(), DLSS5_SCALES[scale_idx].2.to_owned(), TEXT),
+                            ("Variable".to_owned(), "VICTORY_DLSS5".to_owned(), DIM),
+                        ],
+                        reset_entry: None,
+                    };
+                }
+
+                let mode_idx = usize::from(nr_cfg.sync_mode);
+                let mode_lbl = if nr_cfg.sync_mode { "Sync (Linear)" } else { "Async" };
+                let mode_hl = setting_row(ui, state, "dlss5.mode", "Neural rendering mode", nr_cfg.sync_mode, |ui, on_light| {
+                    let idx_lbl = format!("{} / 2", mode_idx + 1);
+                    let delta = gta_stepper(ui, mode_lbl, Some(&idx_lbl), on_light, false, true);
+                    if delta != 0 {
+                        nr_cfg.sync_mode = !nr_cfg.sync_mode;
+                        super::save("dlss5_mode", if nr_cfg.sync_mode { "sync" } else { "async" });
+                    }
+                });
+                if mode_hl {
+                    inspector = InspectorInfo {
+                        title: "DLSS 5 Neural Rendering Mode".to_owned(),
+                        body: "Async runs the network on a background thread with motion-vector tracking (almost no FPS loss). Sync (Linear) evaluates in-order on the queue with zero lag.".to_owned(),
+                        meta: vec![
+                            ("Selected".to_owned(), mode_lbl.to_owned(), TEXT),
+                            ("Variable".to_owned(), "VICTORY_DLSS5_MODE".to_owned(), DIM),
+                        ],
+                        reset_entry: None,
+                    };
+                }
+
+                let style_idx = DLSS5_STYLES.iter().position(|(s, _, _)| *s == nr_cfg.style).unwrap_or(0);
+                let style_hl = setting_row(ui, state, "dlss5.style", "Neural rendering style", nr_cfg.style != 0, |ui, on_light| {
+                    let idx_lbl = format!("{} / {}", style_idx + 1, DLSS5_STYLES.len());
+                    let delta = gta_stepper(ui, DLSS5_STYLES[style_idx].2, Some(&idx_lbl), on_light, false, true);
+                    if delta != 0 {
+                        let next = (style_idx as i32 + delta).rem_euclid(DLSS5_STYLES.len() as i32) as usize;
+                        nr_cfg.style = DLSS5_STYLES[next].0;
+                        super::save("dlss5_style", DLSS5_STYLES[next].1);
+                    }
+                });
+                if style_hl {
+                    inspector = InspectorInfo {
+                        title: "DLSS 5 Neural Rendering Style".to_owned(),
+                        body: "Chooses the DLSS 5 neural rendering aesthetic preset: Default, Natural, or Cinematic.".to_owned(),
+                        meta: vec![
+                            ("Selected".to_owned(), DLSS5_STYLES[style_idx].2.to_owned(), TEXT),
+                            ("Variable".to_owned(), "VICTORY_DLSS5_STYLE".to_owned(), DIM),
+                        ],
+                        reset_entry: None,
+                    };
+                }
+
+                let str_idx = DLSS5_STRENGTHS
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| (*a - nr_cfg.detail_strength).abs().total_cmp(&(*b - nr_cfg.detail_strength).abs()))
+                    .map_or(3, |(i, _)| i);
+                let str_text = format!("{:.2}", DLSS5_STRENGTHS[str_idx]);
+                let str_hl = setting_row(ui, state, "dlss5.strength", "Detail strength", (nr_cfg.detail_strength - 1.0).abs() > 0.01, |ui, on_light| {
+                    let idx_lbl = format!("{} / {}", str_idx + 1, DLSS5_STRENGTHS.len());
+                    let delta = gta_stepper(ui, &str_text, Some(&idx_lbl), on_light, false, true);
+                    if delta != 0 {
+                        let next = (str_idx as i32 + delta).rem_euclid(DLSS5_STRENGTHS.len() as i32) as usize;
+                        nr_cfg.detail_strength = DLSS5_STRENGTHS[next];
+                        super::save("dlss5_strength", &format!("{:.2}", nr_cfg.detail_strength));
+                    }
+                });
+                if str_hl {
+                    inspector = InspectorInfo {
+                        title: "DLSS 5 Detail Strength".to_owned(),
+                        body: "How strongly the neural rendering result is blended onto the image (0.25 to 2.00; 1.00 is the network's own strength).".to_owned(),
+                        meta: vec![
+                            ("Selected".to_owned(), str_text.clone(), TEXT),
+                            ("Variable".to_owned(), "VICTORY_DLSS5_STRENGTH".to_owned(), DIM),
+                        ],
+                        reset_entry: None,
+                    };
+                }
+
+                let fm_lbl = if nr_cfg.follow_motion { "On" } else { "Off" };
+                let fm_hl = setting_row(ui, state, "dlss5.follow_motion", "Follow motion vectors", !nr_cfg.follow_motion, |ui, on_light| {
+                    let idx_lbl = if nr_cfg.follow_motion { "2 / 2" } else { "1 / 2" };
+                    let delta = gta_stepper(ui, fm_lbl, Some(idx_lbl), on_light, false, true);
+                    if delta != 0 {
+                        nr_cfg.follow_motion = !nr_cfg.follow_motion;
+                        super::save("dlss5_follow_motion", if nr_cfg.follow_motion { "1" } else { "0" });
+                    }
+                });
+                if fm_hl {
+                    inspector = InspectorInfo {
+                        title: "Follow Motion Vectors".to_owned(),
+                        body: "Warps async neural rendering results along the scene's motion vectors so details stay locked to moving objects.".to_owned(),
+                        meta: vec![
+                            ("Selected".to_owned(), fm_lbl.to_owned(), TEXT),
+                            ("Variable".to_owned(), "VICTORY_DLSS5_FOLLOW_MOTION".to_owned(), DIM),
+                        ],
+                        reset_entry: None,
+                    };
+                }
+
+                if nr_cfg != orig_nr_cfg {
+                    crate::neural::set_config(nr_cfg);
+                }
             }
 
             section_heading(ui, "GRAPHICS QUALITY");
@@ -1855,6 +2040,44 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
             hairline(ui);
             ui.add_space(4.0);
             kv(ui, "Active upscaler", active_upscaler.clone(), TEXT);
+            #[cfg(windows)]
+            if let Some(sr) = crate::dlss_sr::status() {
+                kv(
+                    ui,
+                    "DLSS 5 SR",
+                    format!(
+                        "{:.1} ms · {} native · {}",
+                        sr.evaluation_ms,
+                        sr.native_kernels,
+                        if sr.gpu_synchronised { "GPU sync" } else { "CPU sync" }
+                    ),
+                    TEAL,
+                );
+            } else if crate::dlss_sr::refused() {
+                kv(ui, "DLSS 5 SR", "Failed (check logs)".to_owned(), BAD);
+            }
+            #[cfg(windows)]
+            if let Some(nr) = crate::neural::status() {
+                let (state_lbl, color) = match nr.state {
+                    0 => ("Starting...", AMBER),
+                    1 => ("Running", TEAL),
+                    _ => ("Failed", BAD),
+                };
+                let where_lbl = if nr.in_frame { "in-frame" } else { "present" };
+                kv(
+                    ui,
+                    "DLSS 5 NR",
+                    format!(
+                        "{state_lbl} ({where_lbl}) · {}×{} · {:.1} ms ({:.1}/s)",
+                        nr.network_size.0, nr.network_size.1, nr.evaluation_ms, nr.evaluations_per_second
+                    ),
+                    color,
+                );
+            } else if crate::neural::refused() {
+                kv(ui, "DLSS 5 NR", "Failed (check logs)".to_owned(), BAD);
+            } else if crate::neural::on() {
+                kv(ui, "DLSS 5 NR", "Waiting for frame...".to_owned(), AMBER);
+            }
             kv(ui, "Frame generation", if fg_live { "Available" } else { "Inactive" }, if fg_live { TEAL } else { DIM });
             if !fg_live {
                 ui.label(RichText::new(&fg_line).size(11.0).color(FAINT));

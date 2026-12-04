@@ -1592,6 +1592,12 @@ fn trim_batch_buffers() {
     }
 }
 
+/// A host-side callback run directly on the drawing queue right after a
+/// [`HostList`] is submitted (before any subsequent command list in the same
+/// or later submission), used for external queue-boundary passes such as
+/// DLSS 5 Super Resolution (`dlss5nr_upscaler_evaluate`).
+pub(crate) type QueueHook = Box<dyn FnOnce(&ID3D12CommandQueue) + Send>;
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1680,6 +1686,9 @@ pub(crate) struct HostList {
     /// (`prep`): carries pre-folded `ListFront`, early ask, early textures/fills,
     /// and M4 timing through `Detached`, `split`, and `Joined`.
     prep: Mutex<Option<(std::sync::Arc<prep::SubmissionPrep>, usize)>>,
+    /// External queue-boundary hook run on the drawing queue immediately after
+    /// this list is submitted (before the next list runs).
+    after: Mutex<Option<QueueHook>>,
 }
 
 impl Drop for HostList {
@@ -5044,6 +5053,7 @@ impl Host {
                 hudless: std::sync::atomic::AtomicBool::new(false),
                 prepared: std::sync::atomic::AtomicU64::new(0),
                 prep: Mutex::new(None),
+                after: Mutex::new(None),
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
@@ -6549,16 +6559,45 @@ impl Host {
     ///
     /// # Safety
     /// As `ExecuteCommandLists`'s: closed lists.
-    unsafe fn send_parts(&self, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64) {
+    unsafe fn send_parts(&self, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, hooks: Vec<(usize, QueueHook)>, value: u64) {
         // SAFETY: the caller's.
-        unsafe { self.send_parts_as(lists, cuts, value, join_send()) }
+        unsafe { self.send_parts_as(lists, cuts, hooks, value, join_send()) }
     }
 
     /// [`Host::send_parts`], joined in one call or not as `join` says.
     ///
     /// # Safety
     /// As [`Host::send_parts`].
-    unsafe fn send_parts_as(&self, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64, join: bool) {
+    unsafe fn send_parts_as(&self, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, hooks: Vec<(usize, QueueHook)>, value: u64, join: bool) {
+        if !hooks.is_empty() {
+            let mut seg_start = 0usize;
+            for (pos, hook) in hooks {
+                let pos = pos.min(lists.len());
+                if pos > seg_start {
+                    let seg_cuts: Vec<usize> = cuts
+                        .iter()
+                        .copied()
+                        .filter(|&c| c > seg_start && c < pos)
+                        .map(|c| c - seg_start)
+                        .collect();
+                    // SAFETY: closed lists in this slice.
+                    unsafe { self.send_parts_as(&lists[seg_start..pos], seg_cuts, Vec::new(), value, join) };
+                }
+                hook(&self.queue);
+                seg_start = pos;
+            }
+            if seg_start < lists.len() {
+                let seg_cuts: Vec<usize> = cuts
+                    .iter()
+                    .copied()
+                    .filter(|&c| c > seg_start && c < lists.len())
+                    .map(|c| c - seg_start)
+                    .collect();
+                // SAFETY: closed lists in the tail slice.
+                unsafe { self.send_parts_as(&lists[seg_start..], seg_cuts, Vec::new(), value, join) };
+            }
+            return;
+        }
         // (The textures on their way to the card first, for a moment at most.)
         crate::texture::ahead::land();
         let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();
@@ -6865,6 +6904,7 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         let valid_fills = turn_prep.as_ref().map(|tp| &tp.valid_fills);
+        let mut hooks: Vec<(usize, QueueHook)> = Vec::new();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, valid_fills, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6888,6 +6928,9 @@ impl Host {
                 },
             ));
             lists.push(list.list.cast().ok());
+            if let Some(hook) = list.take_after() {
+                hooks.push((lists.len(), hook));
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -6990,6 +7033,7 @@ impl Host {
             marks.push((lists.len(), crate::copystat::Timed::Other));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
+            hooks.iter_mut().for_each(|h| h.0 += 1);
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
@@ -7000,6 +7044,7 @@ impl Host {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
+                hooks.iter_mut().for_each(|h| h.0 += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             if let Some((heaps, made)) = to_send {
@@ -7013,6 +7058,7 @@ impl Host {
                     made,
                     lists,
                     cuts,
+                    hooks,
                     value: *submitted,
                     #[cfg(feature = "diagnostics")]
                     stamp,
@@ -7023,7 +7069,7 @@ impl Host {
             } else {
                 // SAFETY: closed lists; the fence is ours.
                 let signalled = unsafe {
-                    self.send_parts(&lists, cuts, *submitted);
+                    self.send_parts(&lists, cuts, hooks, *submitted);
                     self.queue.Signal(&self.fence, *submitted)
                 };
                 awake::sent(&self.device);
@@ -7080,12 +7126,29 @@ impl Host {
         // the top drained it, and the submission lock is held since.)
         send_stage::drain();
         submitting(2, runs.len());
+        let mut hooks_iter = hooks.into_iter().peekable();
+        let mut list_cursor = 0usize;
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
+            let group_end = list_cursor + group.len();
+            let mut group_hooks: Vec<(usize, QueueHook)> = Vec::new();
+            while let Some(&(pos, _)) = hooks_iter.peek() {
+                if pos <= group_end {
+                    let (pos, hook) = hooks_iter.next().unwrap();
+                    group_hooks.push((pos.saturating_sub(list_cursor), hook));
+                } else {
+                    break;
+                }
+            }
+            list_cursor = group_end;
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                if group_hooks.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                } else {
+                    self.send_parts_as(group, Vec::new(), group_hooks, *submitted, false);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -7650,6 +7713,17 @@ impl HostList {
         self.prepared.store(id, Ordering::Release);
     }
 
+    /// Attaches an external queue-boundary hook to run immediately after this
+    /// list is submitted to the drawing queue.
+    pub(crate) fn set_after(&self, hook: QueueHook) {
+        *self.after.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Takes the external queue-boundary hook, if any, at submission time.
+    pub(crate) fn take_after(&self) -> Option<QueueHook> {
+        self.after.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     /// Stable identity of this host list across moves into `Detached` (R2).
     pub(crate) fn id(&self) -> usize {
         self.list.as_raw() as usize
@@ -7727,6 +7801,7 @@ impl HostList {
         self._alive.used();
         self.hudless.store(false, Ordering::Release);
         self.prepared.store(0, Ordering::Release);
+        *self.after.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some((prep, _)) = self.prep.lock().unwrap_or_else(|e| e.into_inner()).take() {
             prep.finish_for_turn();
         }
@@ -11153,6 +11228,12 @@ struct Presenter {
     /// The swap chain is FFX's frame-interpolation one
     /// (`VICTORY_FSR_FRAMEGEN`, [`crate::framegen`]).
     framegen: Option<crate::framegen::Swap>,
+    /// DLSS frame generation ([`crate::dlssg`]): the lists that copy the
+    /// generated frames into the buffers, and the submission each last flew as.
+    dlssg_lists: Vec<(HostList, u64)>,
+    /// DLSS 5 neural rendering ([`crate::neural`]): the lists its pass is
+    /// recorded on, and the submission each last flew as.
+    neural_lists: Vec<(HostList, u64)>,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -11764,6 +11845,103 @@ impl Host {
                 }
             }
         }
+        // DLSS frame generation (VICTORY_DLSSG): this frame goes to the
+        // worker; what is shown now is the last present's: its generated
+        // frames, each copied into a buffer (with the overlay) and presented,
+        // spread over a real frame's time, then its real frame below in place
+        // of this one. One plane, the buffers the picture's size.
+        // DLSS 5 neural rendering (VICTORY_DLSS5): present-time fallback when
+        // no in-frame post-upscale pass ran this frame (e.g. native console
+        // upscaler or menus). Supports both sync (`dlss5nr_process_queue`) and
+        // async (`dlss5nr_process`) modes; frame generation below takes the result.
+        let neural_out: ID3D12Resource;
+        let (texture, state_u32) = if crate::neural::on() && planes.is_none() && !crate::neural::in_frame_recent() {
+            let recorded = if crate::neural::sync_mode() {
+                crate::neural::record_queue(&self.device, &self.queue, texture, state_u32, (width, height), desc.Format)
+            } else {
+                let finished = FINISHED.load(Ordering::Acquire);
+                let slot = p.neural_lists.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                    let list = self.new_list().ok()?;
+                    list.close();
+                    p.neural_lists.push((list, 0));
+                    Some(p.neural_lists.len() - 1)
+                });
+                slot.and_then(|slot| {
+                    let list = &p.neural_lists[slot].0;
+                    list.reset();
+                    list.keep(texture);
+                    let out = crate::neural::record(&self.device, &list.list, texture, state_u32, (width, height), desc.Format);
+                    if let Some(out) = &out {
+                        list.keep(out);
+                    }
+                    list.close();
+                    let flown = self.execute_own(list);
+                    p.neural_lists[slot].1 = flown;
+                    out
+                })
+            };
+            match recorded {
+                Some(out) => {
+                    neural_out = out;
+                    (&neural_out, 0u32)
+                }
+                None => (texture, state_u32),
+            }
+        } else {
+            (texture, state_u32)
+        };
+        let delayed: ID3D12Resource;
+        // generated frames shown before this present, for the panel's rates (None: generation not running)
+        let mut dlssg_shown: Option<usize> = None;
+        let (texture, state_u32) = if crate::dlssg::on()
+            && planes.is_none()
+            && boxed.is_none()
+            && (buffer_width, buffer_height) == (width, height)
+            && let Some(shown) = crate::dlssg::frame(&self.device, &self.queue, texture, state_u32, (width, height), desc.Format)
+        {
+            let count = shown.generated.len();
+            dlssg_shown = Some(count);
+            for (i, out) in shown.generated.iter().enumerate() {
+                crate::dlssg::pace(i, count);
+                let showing = std::time::Instant::now();
+                let finished = FINISHED.load(Ordering::Acquire);
+                let slot = p.dlssg_lists.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                    let list = self.new_list().ok()?;
+                    list.close();
+                    p.dlssg_lists.push((list, 0));
+                    Some(p.dlssg_lists.len() - 1)
+                });
+                let Some(slot) = slot else { break };
+                // SAFETY: our swap chain and list; the bridge's live texture, in COMMON state.
+                unsafe {
+                    let index = p.swap_chain.GetCurrentBackBufferIndex();
+                    let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else { break };
+                    let copy = &p.dlssg_lists[slot].0;
+                    copy.reset();
+                    copy.keep(out);
+                    copy.keep(&back);
+                    copy.list.ResourceBarrier(&[
+                        transition(out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    copy.list.CopyResource(&back, out);
+                    copy.list.ResourceBarrier(&[transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    // the overlay on every frame shown, not only the real ones (slots of their own: 64 on)
+                    p.panel.draw(self, 64 + slot, copy, &back, (width, height), format);
+                    copy.list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+                    copy.close();
+                    let flown = self.execute_own(copy);
+                    p.dlssg_lists[slot].1 = flown;
+                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                }
+                crate::dlssg::add(crate::dlssg::Part::ShowGenerated, showing.elapsed());
+            }
+            crate::dlssg::pace(count, count);
+            delayed = shown.real;
+            (&delayed, 0u32)
+        } else {
+            (texture, state_u32)
+        };
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
@@ -12050,7 +12228,10 @@ impl Host {
                 if let Some(fg) = p.framegen.as_mut() {
                     fg.after_present(&p.swap_chain, generated);
                     p.panel.set_generation(fg.rate());
+                } else if let Some(n) = dlssg_shown {
+                    p.panel.set_generation(crate::dlssg::presented(n));
                 }
+                crate::neural::presented(&self.queue);
                 p.panel.frame(p.meter.line_due());
             }
             let presented = p.meter.record_present(p.hwnd, status);
@@ -12121,6 +12302,8 @@ impl Host {
                 panel: panel::Panel::new(),
                 clear_view: None,
                 framegen,
+                dlssg_lists: Vec::new(),
+                neural_lists: Vec::new(),
             })
         }
     }

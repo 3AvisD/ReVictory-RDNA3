@@ -130,15 +130,19 @@ pub fn set_upscaler(line: String) {
     *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
 }
 
-/// The FSR version the menu chose while playing (3 or 4; 0: none chosen).
+/// The upscaler version the menu chose while playing (3 = FSR 3.1, 4 = FSR 4, 5 = DLSS 5 SR; 0: none chosen).
 static FSR_VERSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub(crate) fn choose_fsr_version(version: &str) {
-    let version = if version == "4" { 4 } else { 3 };
+    let version = match version {
+        "4" => 4,
+        "5" => 5,
+        _ => 3,
+    };
     FSR_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The FSR version the menu chose while playing: 3 or 4.
+/// The upscaler version the menu chose while playing: 3 (FSR 3.1), 4 (FSR 4), or 5 (DLSS 5 SR).
 pub fn fsr_version_chosen() -> Option<u8> {
     match FSR_VERSION.load(std::sync::atomic::Ordering::Relaxed) {
         0 => None,

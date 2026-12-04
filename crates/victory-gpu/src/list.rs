@@ -363,6 +363,41 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// Splits a title list at an external queue-boundary pass (such as DLSS 5
+/// Super Resolution): attaches `hook` to the current host list, closes it,
+/// moves it into `earlier`, opens a fresh host list for subsequent commands,
+/// and replays the title's draw state onto the new list.
+#[cfg(windows)]
+pub(crate) fn cut_after_external(this: This, hook: crate::host::QueueHook) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.is_none() {
+        return false;
+    }
+    let Some(fresh) = fresh_list() else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("no host list available to split command list for external queue pass"));
+        return false;
+    };
+    let current = list.host.as_ref().unwrap();
+    current.set_after(hook);
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.external_compute();
+        state.replay(host);
+    }
+    true
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 #[cfg(windows)]

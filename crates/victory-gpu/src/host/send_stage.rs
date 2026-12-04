@@ -81,6 +81,9 @@ pub(super) struct Job {
     pub(super) lists: Vec<Option<ID3D12CommandList>>,
     /// Where a part begins in `lists`: each goes in a call of its own.
     pub(super) cuts: Vec<usize>,
+    /// External queue-boundary hooks (`(list_index, hook)`), run on the
+    /// drawing queue right after `lists[..list_index]` is submitted.
+    pub(super) hooks: Vec<(usize, super::QueueHook)>,
     /// The value signalled on the host's fence behind them.
     pub(super) value: u64,
     /// For the timeline.
@@ -223,6 +226,7 @@ fn send(host: &super::Host, job: Job) {
         made,
         lists,
         cuts,
+        hooks,
         value,
         #[cfg(feature = "diagnostics")]
         stamp,
@@ -245,7 +249,7 @@ fn send(host: &super::Host, job: Job) {
     // SAFETY: closed lists; the fence is ours, and its values are given in
     // the order the jobs come.
     let signalled = unsafe {
-        host.send_parts(&lists, cuts, value);
+        host.send_parts(&lists, cuts, hooks, value);
         host.queue.Signal(&host.fence, value)
     };
     if let Err(e) = signalled {

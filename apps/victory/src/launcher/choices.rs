@@ -83,6 +83,18 @@ pub(super) struct Choices {
     /// An index of [`PROFILES`].
     pub fsr: usize,
     pub fsr4: bool,
+    /// Index of [`DLSS5_SCALES`] (`VICTORY_DLSS5`, 0 = off).
+    pub dlss5_nr: usize,
+    /// `true` = linear/sync (`dlss5nr_process_queue`), `false` = async (`dlss5nr_process`).
+    pub dlss5_mode_sync: bool,
+    /// Index of [`DLSS5_STYLES`] (`VICTORY_DLSS5_STYLE`).
+    pub dlss5_style: usize,
+    /// Index of [`DLSS5_STRENGTHS`] (`VICTORY_DLSS5_STRENGTH`).
+    pub dlss5_strength: usize,
+    /// `VICTORY_DLSS5_FOLLOW_MOTION`.
+    pub dlss5_follow_motion: bool,
+    /// Optional path to the `dlss5nr` runtime directory (`VICTORY_DLSS5_DIR`).
+    pub dlss5_dir: String,
     pub framegen: bool,
     /// Frame generation by FSR 3.1 where FSR 4's is offered too.
     pub framegen_3: bool,
@@ -124,6 +136,28 @@ pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
     ("medium", "Medium"),
     ("high", "High"),
     ("max", "Max"),
+];
+pub(super) const DLSS5_SCALES: [(&str, &str); 6] = [
+    ("0", "Off"),
+    ("0.25", "25% (Fastest)"),
+    ("0.35", "35%"),
+    ("0.5", "50% (Balanced)"),
+    ("0.75", "75% (High)"),
+    ("1.0", "100% (Native)"),
+];
+pub(super) const DLSS5_STYLES: [(&str, &str); 3] = [
+    ("0", "Default"),
+    ("1", "Natural"),
+    ("2", "Cinematic"),
+];
+pub(super) const DLSS5_STRENGTHS: [(&str, &str); 7] = [
+    ("0.25", "0.25"),
+    ("0.50", "0.50"),
+    ("0.75", "0.75"),
+    ("1.00", "1.00 (Default)"),
+    ("1.25", "1.25"),
+    ("1.50", "1.50"),
+    ("2.00", "2.00 (Max)"),
 ];
 
 /// Logical CPU count used to auto-scale worker threads.
@@ -173,6 +207,12 @@ impl Default for Choices {
             // its own (AMD's runs, at more of the card's time).
             fsr: 2,
             fsr4: false,
+            dlss5_nr: 0,
+            dlss5_mode_sync: false,
+            dlss5_style: 0,
+            dlss5_strength: 3,
+            dlss5_follow_motion: true,
+            dlss5_dir: String::new(),
             framegen: true,
             framegen_3: false,
             cap: CAPS[2].0.into(),
@@ -241,10 +281,34 @@ impl Choices {
         c.log = on("log", c.log);
         c.skip_intro = on("skip_intro", c.skip_intro);
         c.prepare = on("prepare", c.prepare);
+        if let Some(dir) = own.get("dlss5_dir") {
+            c.dlss5_dir = dir.clone();
+        }
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
         c.fsr4 = menu.get("fsr_version").map_or(c.fsr4, |v| v == "4");
+        if let Some(v) = menu.get("dlss5_scale")
+            && let Some(pos) = DLSS5_SCALES.iter().position(|(k, _)| *k == v.trim())
+        {
+            c.dlss5_nr = pos;
+        }
+        if let Some(v) = menu.get("dlss5_mode") {
+            c.dlss5_mode_sync = matches!(v.trim().to_ascii_lowercase().as_str(), "sync" | "linear" | "1");
+        }
+        if let Some(v) = menu.get("dlss5_style")
+            && let Some(pos) = DLSS5_STYLES.iter().position(|(k, _)| *k == v.trim())
+        {
+            c.dlss5_style = pos;
+        }
+        if let Some(v) = menu.get("dlss5_strength")
+            && let Some(pos) = DLSS5_STRENGTHS.iter().position(|(k, _)| *k == v.trim())
+        {
+            c.dlss5_strength = pos;
+        }
+        if let Some(v) = menu.get("dlss5_follow_motion") {
+            c.dlss5_follow_motion = v.trim() != "0";
+        }
         c.framegen = menu.get("fsr_framegen").map_or(c.framegen, |v| v == "1");
         if let Some(cap) = menu.get("frame_interval_ms").filter(|v| v.parse::<f64>().is_ok()) {
             c.cap = cap.clone();
@@ -272,6 +336,7 @@ impl Choices {
             ("log", bit(self.log)),
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
+            ("dlss5_dir", self.dlss5_dir.as_str()),
             ("extra", self.extra.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
@@ -281,6 +346,11 @@ impl Choices {
     pub(super) fn menu(&self, old: &str) -> String {
         let mut text = with_line(old, "fsr_profile", PROFILES[self.fsr].0);
         text = with_line(&text, "fsr_version", if self.fsr4 { "4" } else { "3" });
+        text = with_line(&text, "dlss5_scale", DLSS5_SCALES[self.dlss5_nr.min(DLSS5_SCALES.len() - 1)].0);
+        text = with_line(&text, "dlss5_mode", if self.dlss5_mode_sync { "sync" } else { "async" });
+        text = with_line(&text, "dlss5_style", DLSS5_STYLES[self.dlss5_style.min(DLSS5_STYLES.len() - 1)].0);
+        text = with_line(&text, "dlss5_strength", DLSS5_STRENGTHS[self.dlss5_strength.min(DLSS5_STRENGTHS.len() - 1)].0);
+        text = with_line(&text, "dlss5_follow_motion", if self.dlss5_follow_motion { "1" } else { "0" });
         text = with_line(&text, "fsr_framegen", if self.framegen { "1" } else { "0" });
         with_line(&text, "frame_interval_ms", &self.cap)
     }
@@ -339,6 +409,16 @@ impl Choices {
         // go before what is chosen here. FSR 4K is Series X only.)
         set("VICTORY_FSR_4K", if fsr_on { PROFILES[self.fsr].0 } else { "0" });
         set("VICTORY_FSR_VERSION", if self.fsr4 { "4" } else { "3" });
+        if self.dlss5_nr > 0 {
+            set("VICTORY_DLSS5", DLSS5_SCALES[self.dlss5_nr.min(DLSS5_SCALES.len() - 1)].0);
+            set("VICTORY_DLSS5_MODE", if self.dlss5_mode_sync { "sync" } else { "async" });
+            set("VICTORY_DLSS5_STYLE", DLSS5_STYLES[self.dlss5_style.min(DLSS5_STYLES.len() - 1)].0);
+            set("VICTORY_DLSS5_STRENGTH", DLSS5_STRENGTHS[self.dlss5_strength.min(DLSS5_STRENGTHS.len() - 1)].0);
+            set("VICTORY_DLSS5_FOLLOW_MOTION", if self.dlss5_follow_motion { "1" } else { "0" });
+        }
+        if !self.dlss5_dir.trim().is_empty() {
+            set("VICTORY_DLSS5_DIR", self.dlss5_dir.trim());
+        }
         if !(self.framegen && fsr_on) {
             set("VICTORY_FSR_FRAMEGEN", "0");
         }
@@ -403,6 +483,12 @@ mod tests {
             exe: r"C:\a b\game.exe".into(),
             fsr: 2,
             fsr4: false,
+            dlss5_nr: 0,
+            dlss5_mode_sync: false,
+            dlss5_style: 0,
+            dlss5_strength: 3,
+            dlss5_follow_motion: true,
+            dlss5_dir: String::new(),
             framegen: true,
             framegen_3: true,
             cap: "16.667".into(),

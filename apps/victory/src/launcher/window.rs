@@ -31,7 +31,8 @@ use windows_sys::Win32::UI::Shell::SHCreateMemStream;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::choices::{
-    CAPS, Choices, INPLACE_MODES, PROFILES, THREAD_PROFILES, extra, logical_cpus, thread_counts, threads_for,
+    CAPS, Choices, DLSS5_SCALES, DLSS5_STRENGTHS, DLSS5_STYLES, INPLACE_MODES, PROFILES,
+    THREAD_PROFILES, extra, logical_cpus, thread_counts, threads_for,
 };
 use super::{
     BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, fmt_num, home, keep, kept, probe_cache, start, wide,
@@ -42,6 +43,7 @@ pub(super) const DONE: u32 = WM_APP + 1;
 const MOUSE_LEAVE: u32 = 0x2a3;
 const EXE: i32 = 100;
 const EXTRA: i32 = 101;
+const DLSS5_DIR: i32 = 102;
 
 const WIDTH: i32 = 1152;
 const HEIGHT: i32 = 648;
@@ -85,12 +87,13 @@ const BORDER_CRISP_ARGB: u32 = 0x44ffffff;
 enum Tab {
     Home,
     Graphics,
+    Dlss5,
     Performance,
     Tools,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Home, Tab::Graphics, Tab::Performance, Tab::Tools];
+    const ALL: [Tab; 5] = [Tab::Home, Tab::Graphics, Tab::Dlss5, Tab::Performance, Tab::Tools];
 
     fn prev(self) -> Tab {
         let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
@@ -114,6 +117,7 @@ enum What {
     // Top bar & window controls
     TabHome,
     TabGraphics,
+    TabDlss5,
     TabPerformance,
     TabTools,
     Minimize,
@@ -129,6 +133,13 @@ enum What {
     Console,
     Borderless,
     RayTracing,
+    // DLSS 5 tab
+    Dlss5Nr,
+    Dlss5Mode,
+    Dlss5Style,
+    Dlss5Strength,
+    Dlss5FollowMotion,
+    Dlss5Browse,
     // Performance tab
     Fast,
     Stream,
@@ -182,29 +193,41 @@ const fn perf_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'s
     Widget { what, scope: Scope::Tab(Tab::Performance), kind, label, help, at: [42, y, 640, 36] }
 }
 
+const fn dlss_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
+    Widget { what, scope: Scope::Tab(Tab::Dlss5), kind, label, help, at: [42, y, 640, 36] }
+}
+
 const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], help: &'static str) -> Widget {
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 33] = [
+const WIDGETS: [Widget; 40] = [
     // --- Global top bar ---
-    Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
-    Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
-    Widget { what: What::TabPerformance, scope: Scope::Global, kind: Kind::Tab, label: "PERFORMANCE", help: "Renderer optimizations, presets, and launch overrides.", at: [547, 12, 136, 28] },
-    Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "GAME & TOOLS", help: "Game executable location, shader translation, and pipeline warming.", at: [685, 12, 136, 28] },
+    Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [300, 12, 88, 28] },
+    Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "AMD FSR upscaling, AMD FSR frame generation, frame cap, and display options.", at: [390, 12, 108, 28] },
+    Widget { what: What::TabDlss5, scope: Scope::Global, kind: Kind::Tab, label: "DLSS 5", help: "NVIDIA DLSS 5 Neural Rendering over ZLUDA (paired with AMD FSR upscaling & frame generation).", at: [500, 12, 92, 28] },
+    Widget { what: What::TabPerformance, scope: Scope::Global, kind: Kind::Tab, label: "PERFORMANCE", help: "Renderer optimizations, presets, and launch overrides.", at: [594, 12, 128, 28] },
+    Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "GAME & TOOLS", help: "Game executable location, shader translation, and pipeline warming.", at: [724, 12, 128, 28] },
     Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1068, 12, 34, 28] },
     Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1106, 12, 34, 28] },
     // --- Home tab ---
     Widget { what: What::HomeSummary, scope: Scope::Tab(Tab::Home), kind: Kind::HomePill, label: "Profile", help: "Click to configure Graphics and Performance settings.", at: [266, 456, 620, 40] },
     // --- Graphics tab ---
     row(What::Fsr, Tab::Graphics, Kind::Step, "Upscaler", 104, "AMD's PC upscaler in place of the game's own. Lower profiles free up the graphics card, not the processor."),
-    row(What::FsrVersion, Tab::Graphics, Kind::Step, "FSR version", 146, "FSR 4 where the graphics card has it, or FSR 3.1. Can also be changed in game (F1)."),
-    row(What::Framegen, Tab::Graphics, Kind::Switch, "Frame generation", 188, "A frame made between each two of the game's. Needs the FSR upscaler. Can be switched in game (F1)."),
+    row(What::FsrVersion, Tab::Graphics, Kind::Step, "FSR version", 146, "FSR 4 where the graphics card has it, or FSR 3.1. Can also be changed live in game (F1)."),
+    row(What::Framegen, Tab::Graphics, Kind::Switch, "Frame generation", 188, "AMD FSR frame generation: a frame made between each two of the game's. Needs the FSR upscaler. Can be switched in game (F1)."),
     row(What::FramegenVersion, Tab::Graphics, Kind::Step, "Generated by", 230, "FSR 4's frame generation ghosts less; FSR 3.1's is there for cards without it."),
     row(What::Cap, Tab::Graphics, Kind::Step, "Frame cap", 320, "The game's frame rate. Can be changed in game (F1), and is kept."),
     row(What::Console, Tab::Graphics, Kind::Step, "Console", 362, "The console the game believes it runs on: it picks its resolution and memory by it."),
     row(What::Borderless, Tab::Graphics, Kind::Switch, "Borderless full screen", 404, "The picture over the whole screen, without a window frame."),
     row(What::RayTracing, Tab::Graphics, Kind::Switch, "Ray-traced lighting", 446, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
+    // --- DLSS 5 tab (Neural Rendering only; AMD FSR handles SR & FG) ---
+    dlss_row(What::Dlss5Nr, Kind::Step, "Neural rendering scale", 104, "Turns on NVIDIA DLSS 5 Neural Rendering (nvngx_dlssnr.dll) and sets its internal resolution fraction (25%–100%). Runs in-frame after AMD FSR upscaling with full depth and motion vectors."),
+    dlss_row(What::Dlss5Mode, Kind::Step, "Execution mode", 146, "Async runs the network on a background thread with motion tracking and smooth frame blending (almost no FPS loss). Sync (Linear) evaluates in-order on the queue with zero lag."),
+    dlss_row(What::Dlss5Style, Kind::Step, "Neural rendering style", 188, "Chooses the DLSS 5 neural rendering aesthetic preset: Default, Natural, or Cinematic. Live-editable in F1 menu."),
+    dlss_row(What::Dlss5Strength, Kind::Step, "Detail strength", 230, "Controls how strongly the neural rendering result is blended onto the frame (0.25 to 2.00; 1.00 is the network's default)."),
+    dlss_row(What::Dlss5FollowMotion, Kind::Switch, "Follow motion vectors", 272, "Warps async neural rendering results along the scene's motion vectors so details stay locked to moving objects."),
+    button(What::Dlss5Browse, Scope::Tab(Tab::Dlss5), "BROWSE", [572, 376, 110, 34], "Select dlss5nr_runtime.dll to set the DLSS 5 runtime folder (VICTORY_DLSS5_DIR). Leave blank to auto-detect dlss5nr beside victory.exe."),
     // --- Performance tab ---
     perf_row(What::Fast, Kind::Switch, "Fast renderer", 90, "The renderer settings measured to save time. Recommended."),
     perf_row(What::Stream, Kind::Switch, "Larger streaming limits", 128, "The game's streaming limits raised from the console's. Recommended."),
@@ -309,6 +332,10 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
     match what {
         What::Fsr => fixed(&PROFILES.map(|(_, name)| name), c.fsr),
         What::FsrVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4)),
+        What::Dlss5Nr => fixed(&DLSS5_SCALES.map(|(_, name)| name), c.dlss5_nr.min(DLSS5_SCALES.len() - 1)),
+        What::Dlss5Mode => fixed(&["Async (Low Cost)", "Sync (Zero Lag)"], usize::from(c.dlss5_mode_sync)),
+        What::Dlss5Style => fixed(&DLSS5_STYLES.map(|(_, name)| name), c.dlss5_style.min(DLSS5_STYLES.len() - 1)),
+        What::Dlss5Strength => fixed(&DLSS5_STRENGTHS.map(|(_, name)| name), c.dlss5_strength.min(DLSS5_STRENGTHS.len() - 1)),
         What::FramegenVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3)),
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
         What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
@@ -346,6 +373,10 @@ fn choose(what: What, at: usize, c: &mut Choices) {
     match what {
         What::Fsr => c.fsr = at.min(PROFILES.len() - 1),
         What::FsrVersion => c.fsr4 = at == 0,
+        What::Dlss5Nr => c.dlss5_nr = at.min(DLSS5_SCALES.len() - 1),
+        What::Dlss5Mode => c.dlss5_mode_sync = at == 1,
+        What::Dlss5Style => c.dlss5_style = at.min(DLSS5_STYLES.len() - 1),
+        What::Dlss5Strength => c.dlss5_strength = at.min(DLSS5_STRENGTHS.len() - 1),
         What::FramegenVersion => c.framegen_3 = at == 1,
         What::Console => c.series_s = at == 1,
         What::Inplace => c.inplace = at.min(2) as u8,
@@ -362,6 +393,7 @@ fn choose(what: What, at: usize, c: &mut Choices) {
 fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
     Some(match what {
         What::Framegen => &mut c.framegen,
+        What::Dlss5FollowMotion => &mut c.dlss5_follow_motion,
         What::Borderless => &mut c.borderless,
         What::RayTracing => &mut c.ray_tracing,
         What::Fast => &mut c.fast,
@@ -381,6 +413,7 @@ fn usable(what: What, c: &Choices, has_progress: bool) -> bool {
     match what {
         What::Fsr => !c.series_s,
         What::FsrVersion | What::Framegen => !c.series_s && c.fsr != 0,
+        What::Dlss5Mode | What::Dlss5Style | What::Dlss5Strength | What::Dlss5FollowMotion => c.dlss5_nr > 0,
         What::FramegenVersion => !c.series_s && c.fsr != 0 && c.framegen,
         What::Threads => c.fast,
         What::Play => !BUSY.load(Ordering::Acquire) || has_progress,
@@ -439,6 +472,9 @@ fn short_profile_summary(c: &Choices) -> String {
     }
     if c.framegen && fsr_on {
         parts.push(if c.framegen_3 { "FG 3.1".into() } else { "FRAME GEN".into() });
+    }
+    if c.dlss5_nr > 0 {
+        parts.push("DLSS 5 NR".into());
     }
     let (caps, cap_i) = values(What::Cap, c);
     if let Some(cap) = caps.get(cap_i) {
@@ -683,6 +719,7 @@ fn tab_of(what: What) -> Option<Tab> {
     match what {
         What::TabHome => Some(Tab::Home),
         What::TabGraphics => Some(Tab::Graphics),
+        What::TabDlss5 => Some(Tab::Dlss5),
         What::TabPerformance => Some(Tab::Performance),
         What::TabTools => Some(Tab::Tools),
         _ => None,
@@ -696,7 +733,7 @@ fn draw_top_bar(c: &Canvas, s: &State) {
     // Top-left signature hollow rose-pink VI monogram + wordmark.
     c.draw_vi_monogram(22.0, 15.0, 22.0, 0xee00_0000 | ROSE);
     c.text("ReVIctory", [62, 12, 78, 28], 15, 700, INK, LINE);
-    c.text(concat!("v", env!("CARGO_PKG_VERSION")), [140, 14, 60, 26], 11, 400, FAINT, LINE);
+    c.text(concat!("v", env!("CARGO_PKG_VERSION"), "  \u{00b7}  VGLALALA"), [140, 14, 152, 26], 11, 400, FAINT, LINE);
 
     // Top-bar widgets (GTA VI tab strip and window controls).
     for (n, w) in WIDGETS.iter().enumerate() {
@@ -779,6 +816,7 @@ fn draw_home(c: &Canvas, s: &State, a: &Assets) {
         };
         c.text(&text, [pill.at[0] + 14, pill.at[1], pill.at[2] - 28, pill.at[3]], 12, 600, if missing_exe { AMBER } else { INK }, LINE | DT_CENTER);
     }
+    c.text("BY VGLALALA", [266, 504, 620, 20], 11, 600, SUBTEXT, LINE | DT_CENTER);
 }
 
 fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
@@ -822,6 +860,15 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             } else {
                 meta.push(("REQUIRES", "FSR + Frame generation".into(), SUBTEXT));
             }
+        }
+        What::Dlss5Nr | What::Dlss5Mode | What::Dlss5Style | What::Dlss5Strength | What::Dlss5FollowMotion | What::Dlss5Browse => {
+            let dlss5_dir = resolved_dlss5_dir(&s.choices);
+            let runtime_ok = dlss5_dir.join("dlss5nr_runtime.dll").is_file();
+            let nr_ok = dlss5_dir.join("nvngx_dlssnr.dll").is_file();
+            meta.push(("RUNTIME DLL", if runtime_ok { "Found".into() } else { "Missing (set folder)".into() }, if runtime_ok { TEAL } else { AMBER }));
+            meta.push(("DLSS NR DLL", if nr_ok { "nvngx_dlssnr.dll ready".into() } else { "nvngx_dlssnr.dll missing".into() }, if nr_ok { TEAL } else { AMBER }));
+            meta.push(("UPSCALER & FG", "AMD FSR (native D3D12)".into(), TEAL));
+            meta.push(("IN-GAME SYNC", "Shared with F1 menu".into(), ROSE));
         }
         What::Fast | What::Stream | What::Soft | What::GpuOpt | What::Safe | What::Defaults => {
             let mode = if s.choices.safe() { ("SAFE MODE", AMBER) } else { ("FAST MODE", TEAL) };
@@ -898,12 +945,31 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
 
     // Compact hint footer in the inspector, tailored per tab.
     let footer_hint = match s.tab {
-        Tab::Graphics => "Click a row to toggle or step. Right-click a stepper to step back.",
-        Tab::Performance => "Click a row to toggle or step. Right-click a stepper to step back.",
+        Tab::Graphics | Tab::Dlss5 | Tab::Performance => "Click a row to toggle or step. Right-click a stepper to step back.",
         Tab::Tools => "Enter launches the game  \u{00b7}  Esc returns Home.",
         Tab::Home => "",
     };
     c.text(footer_hint, [x, BOTTOM_Y - 56, w, 34], 11, 400, FAINT, DT_WORDBREAK);
+}
+
+fn resolved_dlss5_dir(c: &Choices) -> std::path::PathBuf {
+    if !c.dlss5_dir.trim().is_empty() {
+        return std::path::PathBuf::from(c.dlss5_dir.trim());
+    }
+    if let Result::Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let direct = parent.join("dlss5nr");
+        if direct.join("dlss5nr_runtime.dll").is_file() {
+            return direct;
+        }
+        let opti = parent.join("OptiScaler").join("dlss5nr");
+        if opti.join("dlss5nr_runtime.dll").is_file() {
+            return opti;
+        }
+        return direct;
+    }
+    std::path::PathBuf::from("dlss5nr")
 }
 
 fn draw_settings_stage(c: &Canvas, s: &State) {
@@ -915,6 +981,13 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         Tab::Graphics => {
             c.text("UPSCALING & FRAME GENERATION", [42, 74, 640, 22], 13, 700, INK, LINE);
             c.text("DISPLAY & CONSOLE", [42, 290, 640, 22], 13, 700, INK, LINE);
+        }
+        Tab::Dlss5 => {
+            c.text("DLSS 5 NEURAL RENDERING", [42, 74, 640, 22], 13, 700, INK, LINE);
+            c.text("DLSS 5 RUNTIME FOLDER", [42, 348, 640, 22], 13, 700, INK, LINE);
+            c.round_argb([42, 376, 518, 34], 3, 0xff00_0000 | FIELD_RGB);
+            c.stroke_round_argb([42, 376, 518, 34], 3, 1.0, BORDER_CRISP_ARGB);
+            c.text("Leave blank to auto-detect dlss5nr beside victory.exe (or OptiScaler\\dlss5nr).", [42, 416, 640, 20], 11, 400, DIM, LINE);
         }
         Tab::Performance => {
             c.text("RENDERER & STREAMING", [42, 66, 640, 20], 13, 700, INK, LINE);
@@ -1223,7 +1296,7 @@ fn draw(c: &Canvas, s: &State) {
 
     match s.tab {
         Tab::Home => draw_home(c, s, a),
-        Tab::Graphics | Tab::Performance | Tab::Tools => draw_settings_stage(c, s),
+        Tab::Graphics | Tab::Dlss5 | Tab::Performance | Tab::Tools => draw_settings_stage(c, s),
     }
 
     draw_top_bar(c, s);
@@ -1272,17 +1345,22 @@ fn sync_edits(window: HWND, tab: Tab) {
     unsafe {
         let exe = GetDlgItem(window, EXE);
         let extra = GetDlgItem(window, EXTRA);
+        let dlss5_dir = GetDlgItem(window, DLSS5_DIR);
         if !exe.is_null() {
             ShowWindow(exe, if tab == Tab::Tools { SW_SHOW } else { SW_HIDE });
         }
         if !extra.is_null() {
             ShowWindow(extra, if tab == Tab::Performance { SW_SHOW } else { SW_HIDE });
         }
+        if !dlss5_dir.is_null() {
+            ShowWindow(dlss5_dir, if tab == Tab::Dlss5 { SW_SHOW } else { SW_HIDE });
+        }
     }
 }
 
 fn switch_tab(window: HWND, tab: Tab) {
     let leaving_perf = with(|s| s.tab == Tab::Performance && tab != Tab::Performance).unwrap_or(false);
+    let leaving_dlss5 = with(|s| s.tab == Tab::Dlss5 && tab != Tab::Dlss5).unwrap_or(false);
     let changed = with(|s| {
         if s.tab == tab {
             return false;
@@ -1294,6 +1372,10 @@ fn switch_tab(window: HWND, tab: Tab) {
     })
     .unwrap_or(false);
     if changed {
+        if leaving_dlss5 {
+            let typed = text(window, DLSS5_DIR).trim().trim_matches('"').to_owned();
+            with(|s| s.choices.dlss5_dir = typed);
+        }
         if leaving_perf {
             let typed = text(window, EXTRA).trim().to_owned();
             let extra_changed = with(|s| {
@@ -1366,10 +1448,11 @@ pub(super) fn done(window: HWND, code: u32, job: Job) {
 
 /// What the window shows, with what is typed in.
 fn chosen(window: HWND) -> Choices {
-    let (exe, extra) = (text(window, EXE), text(window, EXTRA));
+    let (exe, extra, dlss5_dir) = (text(window, EXE), text(window, EXTRA), text(window, DLSS5_DIR));
     with(|s| {
         s.choices.exe = exe.trim().trim_matches('"').to_owned();
         s.choices.extra = extra.trim().to_owned();
+        s.choices.dlss5_dir = dlss5_dir.trim().trim_matches('"').to_owned();
         s.choices.clone()
     })
     .unwrap_or_default()
@@ -1378,8 +1461,35 @@ fn chosen(window: HWND) -> Choices {
 fn show(window: HWND, c: Choices) {
     set_text(window, EXE, &c.exe);
     set_text(window, EXTRA, &c.extra);
+    set_text(window, DLSS5_DIR, &c.dlss5_dir);
     with(|s| s.choices = c);
     again(window);
+}
+
+fn browse_dlss5(window: HWND) {
+    let mut file = vec![0u16; 1024];
+    let filter = wide("DLSS 5 runtime (dlss5nr_runtime.dll)\0dlss5nr_runtime.dll\0DLL files\0*.dll\0");
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: window,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: a filled description whose buffers outlive the call.
+    if unsafe { GetOpenFileNameW(&mut dialog) } != 0 {
+        let n = file.iter().position(|&c| c == 0).unwrap_or(0);
+        let picked = String::from_utf16_lossy(&file[..n]);
+        let dir = Path::new(&picked)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(picked);
+        set_text(window, DLSS5_DIR, &dir);
+        with(|s| s.choices.dlss5_dir = dir);
+        again(window);
+    }
 }
 
 fn browse(window: HWND) {
@@ -1496,6 +1606,7 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
 fn act(window: HWND, what: What) {
     let jobs = match what {
         What::Browse => return browse(window),
+        What::Dlss5Browse => return browse_dlss5(window),
         What::Defaults => {
             let exe = chosen(window).exe;
             show(window, Choices { exe, ..Choices::default() });
@@ -1718,6 +1829,7 @@ fn edits(window: HWND) {
     for (id, [x, y, w, h], size, hint) in [
         (EXE, [54, 117, 494, 18], 14, "game_scarlett_master.exe"),
         (EXTRA, [54, 474, 616, 18], 13, "VICTORY_NAME=value; VICTORY_OTHER=value"),
+        (DLSS5_DIR, [54, 384, 494, 18], 13, "Auto-detect dlss5nr beside victory.exe"),
     ] {
         // SAFETY: a control in our window, with a font for the process's life.
         unsafe {

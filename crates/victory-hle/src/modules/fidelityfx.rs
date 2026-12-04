@@ -247,6 +247,7 @@ fn chain(of: &CreateUpscale, host: &Host, id: u64) -> CreateChain {
 fn wanted_other(host: &Host) -> Option<(u64, String)> {
     let version = match victory_gpu::overlay::fsr_version_chosen()? {
         4 => FsrVersion::Fsr4,
+        5 => return None, // DLSS 5 Super Resolution runs in place of FidelityFX
         _ => FsrVersion::Fsr3_1,
     };
     choose(host.offered.clone(), version).ok().filter(|(id, _)| *id != host.provider_id)
@@ -866,21 +867,28 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         // (A C bool: its first byte, the reset of the history.)
         dispatch.settings[4] |= 1;
     }
+    let other_name = other.as_ref().map(|(_, name)| name.clone());
+    let ctx_ptr = match other.as_mut() {
+        Some((handle, _)) => handle as *mut *mut c_void,
+        None => context,
+    };
     let list = dispatch.list.cast::<Object>().cast_const();
-    victory_gpu::external::record(list, |list| {
-        let code = match other.as_mut() {
-            Some((handle, _)) => record_dispatch(list, host, handle, &ctx, &mut dispatch, output_size),
-            None => record_dispatch(list, host, context, &ctx, &mut dispatch, output_size),
-        };
-        if changed && code == OK {
-            let name = other.as_ref().map_or(host.provider_name.as_str(), |(_, name)| name.as_str());
-            victory_gpu::overlay::set_upscaler(format!(
-                "AMD FSR {name} (PC FidelityFX) · {}×{} → {}×{}",
-                dispatch.render_size[0], dispatch.render_size[1], output_size[0], output_size[1]
-            ));
-        }
-        code
-    })
+    victory_gpu::external::record_with_split(
+        list,
+        |list| record_dispatch_before(list, host, ctx_ptr, &ctx, dispatch, output_size),
+        |after_list, outcome| {
+            record_dispatch_after(
+                after_list,
+                host,
+                &ctx,
+                output_size,
+                outcome,
+                other_name.as_deref(),
+                changed,
+            );
+        },
+    )
+    .map(|outcome| outcome.code)
     .unwrap_or_else(|| {
         once!(
             warn,
@@ -890,17 +898,68 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     })
 }
 
-fn record_dispatch(
+struct DispatchOutcome {
+    code: u32,
+    dispatch: DispatchUpscale,
+    output_obj: *const Object,
+    used_dlss_sr: bool,
+    dlss_preset: i32,
+    nr_ran_in_hook: bool,
+    nr_inputs: Option<victory_gpu::neural::InFrameInputs>,
+    backing_extents: [Option<(u64, u32)>; 7],
+}
+
+fn build_nr_inputs(
+    resolved: &[Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>; 7],
+    dispatch: &DispatchUpscale,
+    create: &CreateUpscale,
+    output_size: [u32; 2],
+) -> Option<victory_gpu::neural::InFrameInputs> {
+    let color = resolved[6].clone()?;
+    let depth = resolved[1].clone()?;
+    let motion = resolved[2].clone()?;
+    let motion_size = if create.flags & DISPLAY_RESOLUTION_MOTION_VECTORS != 0 {
+        output_size
+    } else {
+        dispatch.render_size
+    };
+    Some(victory_gpu::neural::InFrameInputs {
+        color,
+        size: output_size,
+        depth: (depth.0, depth.1, dispatch.render_size),
+        motion: (motion.0, motion.1, motion_size),
+        motion_scale: dispatch.motion_scale,
+        depth_inverted: create.flags & (1 << 3) != 0,
+        exposure: resolved[3].clone(),
+        pre_exposure: f32::from_bits(dispatch.settings[3]),
+        hdr: create.flags & (1 << 0) != 0,
+        reset: dispatch.settings[4] & 0xff != 0,
+    })
+}
+
+fn record_dispatch_before(
     list: &victory_gpu::external::Recording<'_>,
     host: &Host,
     context: *mut *mut c_void,
     ctx: &Context,
-    dispatch: &mut DispatchUpscale,
+    mut dispatch: DispatchUpscale,
     output_size: [u32; 2],
-) -> u32 {
-    let output = dispatch.resources[6].resource.cast::<Object>();
+) -> (DispatchOutcome, Option<victory_gpu::external::QueueHook>) {
+    let output_obj = dispatch.resources[6].resource.cast::<Object>().cast_const();
+    let fail_outcome = |dispatch| DispatchOutcome {
+        code: PARAMETER,
+        dispatch,
+        output_obj,
+        used_dlss_sr: false,
+        dlss_preset: 0,
+        nr_ran_in_hook: false,
+        nr_inputs: None,
+        backing_extents: [None; 7],
+    };
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
+    let mut resolved: [Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>; 7] =
+        std::array::from_fn(|_| None);
     let mut backing_extents = [None; 7];
     for (index, r) in dispatch.resources.iter_mut().enumerate() {
         if r.resource.is_null() {
@@ -912,21 +971,21 @@ fn record_dispatch(
                 index,
                 "FidelityFX input could not be prepared on the title command list"
             );
-            return PARAMETER;
+            return (fail_outcome(dispatch), None);
         }
         let wanted = host_state(r.state);
         let texture = wanted.and_then(|w| {
             list.texture(r.resource.cast::<Object>(), w)
                 .filter(|&(_, state)| state == w)
         });
-        let Some((texture, _)) = texture else {
+        let Some((texture, actual_state)) = texture else {
             once!(
                 warn,
                 index,
                 state = r.state,
                 "FidelityFX: a resource has no host texture in its state; the upscaling did not run"
             );
-            return PARAMETER;
+            return (fail_outcome(dispatch), None);
         };
         let desc = unsafe { texture.GetDesc() };
         backing_extents[index] = Some((desc.Width, desc.Height));
@@ -945,45 +1004,188 @@ fn record_dispatch(
                 height = desc.Height,
                 "FidelityFX resource cannot cover the active dispatch rectangle"
             );
-            return PARAMETER;
+            return (fail_outcome(dispatch), None);
         }
         r.resource = texture.as_raw();
+        resolved[index] = Some((texture.clone(), actual_state));
         textures.push(texture);
     }
     once!(info, formats = ?textures.iter().map(|t| {
         // SAFETY: a live texture.
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+
+    // DLSS 5 Super Resolution (runs on the drawing queue at a command-list split).
+    if victory_gpu::dlss_sr::active()
+        && let (Some(color), Some(depth), Some(motion), Some(output)) = (
+            resolved[0].clone(),
+            resolved[1].clone(),
+            resolved[2].clone(),
+            resolved[6].clone(),
+        )
+    {
+        let sharpen_on = dispatch.settings[0] & 0xff != 0;
+        let sharpness = if sharpen_on { f32::from_bits(dispatch.settings[1]) } else { 0.0 };
+        let sr_inputs = victory_gpu::dlss_sr::DlssSrInputs {
+            color,
+            depth,
+            motion,
+            output,
+            exposure: resolved[3].clone(),
+            reactive_mask: resolved[4].clone(),
+            transparency_mask: resolved[5].clone(),
+            render_size: dispatch.render_size,
+            output_size,
+            jitter: dispatch.jitter,
+            motion_scale: dispatch.motion_scale,
+            pre_exposure: f32::from_bits(dispatch.settings[3]),
+            sharpness,
+            reset: dispatch.settings[4] & 0xff != 0,
+            ffx_flags: ctx.creation.description.flags,
+        };
+        if let Some((sr_hook, dlss_preset)) = victory_gpu::dlss_sr::prepare_hook(&host.device, sr_inputs) {
+            let nr_inputs = build_nr_inputs(&resolved, &dispatch, &ctx.creation.description, output_size);
+            let mut nr_ran_in_hook = false;
+            let hook: victory_gpu::external::QueueHook = if victory_gpu::neural::on()
+                && victory_gpu::neural::sync_mode()
+                && let Some(nr_in) = build_nr_inputs(&resolved, &dispatch, &ctx.creation.description, output_size)
+                && let Some(nr_hook) = victory_gpu::neural::prepare_in_frame_sync_hook(&host.device, nr_in)
+            {
+                nr_ran_in_hook = true;
+                Box::new(move |queue| {
+                    sr_hook(queue);
+                    nr_hook(queue);
+                })
+            } else {
+                sr_hook
+            };
+            return (
+                DispatchOutcome {
+                    code: OK,
+                    dispatch,
+                    output_obj,
+                    used_dlss_sr: true,
+                    dlss_preset,
+                    nr_ran_in_hook,
+                    nr_inputs,
+                    backing_extents,
+                },
+                Some(hook),
+            );
+        }
+    }
+
+    // Standard FidelityFX PC upscaler path (or fallback if DLSS 5 SR refused).
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
-    if code == OK {
-        victory_gpu::external::output_written(output);
+    let mut nr_ran_in_hook = false;
+    let nr_hook = if code == OK
+        && victory_gpu::neural::on()
+        && victory_gpu::neural::sync_mode()
+        && let Some(nr_in) = build_nr_inputs(&resolved, &dispatch, &ctx.creation.description, output_size)
+    {
+        let h = victory_gpu::neural::prepare_in_frame_sync_hook(&host.device, nr_in);
+        nr_ran_in_hook = h.is_some();
+        h
+    } else {
+        None
+    };
+    let nr_inputs = if code == OK && !nr_ran_in_hook {
+        build_nr_inputs(&resolved, &dispatch, &ctx.creation.description, output_size)
+    } else {
+        None
+    };
+    (
+        DispatchOutcome {
+            code,
+            dispatch,
+            output_obj,
+            used_dlss_sr: false,
+            dlss_preset: 0,
+            nr_ran_in_hook,
+            nr_inputs,
+            backing_extents,
+        },
+        nr_hook,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_dispatch_after(
+    list: &victory_gpu::external::Recording<'_>,
+    host: &Host,
+    ctx: &Context,
+    output_size: [u32; 2],
+    outcome: &DispatchOutcome,
+    other_name: Option<&str>,
+    changed: bool,
+) {
+    let dispatch = &outcome.dispatch;
+    if outcome.code == OK {
+        victory_gpu::external::output_written(outcome.output_obj);
         // FSR frame generation's prepare pass, right behind on the same list,
         // from the same depth and motion vectors in the same states.
-        victory_gpu::framegen::prepare(list, &prepare_inputs(dispatch, &ctx.creation.description));
-        ctx.first_dispatch.call_once(|| {
-            tracing::info!(provider = host.provider_name, render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
-                jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
-                "FidelityFX recorded the title's temporal dispatch");
-            victory_gpu::overlay::set_upscaler(format!(
-                "AMD FSR {} (PC FidelityFX) · {}×{} → {}×{}",
-                host.provider_name,
+        let inputs = prepare_inputs(dispatch, &ctx.creation.description);
+        victory_gpu::framegen::prepare(list, &inputs);
+        // DLSS frame generation (VICTORY_DLSSG): copies of the same depth and motion vectors.
+        victory_gpu::dlssg::capture(list, &inputs);
+        // DLSS 5 neural rendering (in-frame async mode, with depth & motion vectors).
+        if !outcome.nr_ran_in_hook
+            && victory_gpu::neural::on()
+            && !victory_gpu::neural::sync_mode()
+            && let Some(nr_in) = outcome.nr_inputs.as_ref()
+        {
+            victory_gpu::neural::record_in_frame(&host.device, list.commands(), nr_in);
+        }
+
+        // Update the overlay's active upscaler label whenever the provider changes.
+        static LAST_LABEL: Mutex<Option<String>> = Mutex::new(None);
+        let label = if outcome.used_dlss_sr {
+            format!(
+                "NVIDIA DLSS 5 SR ({}) · {}×{} → {}×{}",
+                victory_gpu::dlss_sr::preset_label(outcome.dlss_preset),
                 dispatch.render_size[0],
                 dispatch.render_size[1],
                 output_size[0],
                 output_size[1]
-            ));
+            )
+        } else {
+            let name = other_name.unwrap_or(host.provider_name.as_str());
+            format!(
+                "AMD FSR {name} (PC FidelityFX) · {}×{} → {}×{}",
+                dispatch.render_size[0],
+                dispatch.render_size[1],
+                output_size[0],
+                output_size[1]
+            )
+        };
+        let mut last = LAST_LABEL.lock().unwrap_or_else(|e| e.into_inner());
+        if changed || last.as_deref() != Some(label.as_str()) {
+            *last = Some(label.clone());
+            victory_gpu::overlay::set_upscaler(label);
+        }
+        drop(last);
+
+        ctx.first_dispatch.call_once(|| {
+            tracing::info!(
+                provider = if outcome.used_dlss_sr { "DLSS 5 SR" } else { host.provider_name.as_str() },
+                render = ?dispatch.render_size,
+                output = ?output_size,
+                backing_extents = ?outcome.backing_extents,
+                jitter = ?dispatch.jitter,
+                motion_vector_scale = ?dispatch.motion_scale,
+                "FidelityFX recorded the title's temporal dispatch"
+            );
         });
     } else {
         once!(
             warn,
-            code,
+            code = outcome.code,
             provider = host.provider_name,
             "FidelityFX provider rejected the title dispatch"
         );
     }
-    code
 }
 
 /// What frame generation's prepare pass takes from an upscaling whose

@@ -10,18 +10,28 @@ version of the game on a Windows PC from **your own copy** of the game.
 
 ## What to expect
 
-Measured on one PC: Radeon RX 7900 XTX, Ryzen 7 9800X3D, 32 GB RAM, Windows 11, 4K
-screen. The full measurements are in [docs/my-pc/README.md](docs/my-pc/README.md).
+Measured on one PC: **Radeon RX 7900 XTX**, **Ryzen 7 9800X3D**, **32 GB RAM**, Windows 11, **4K** (`3840×2160`, AMD FSR 3.1 Balanced `2258×1270`).
 
-| | Before tuning | With this version |
-|---|---|---|
-| Frames the game renders, busy streets | about 20 fps | **about 27-30 fps** |
-| Frames the game renders, standing still | | **about 31-33 fps** |
-| Frames on screen (with frame generation) | | **about 55-65 fps** |
-| Stutter drops to 4-10 fps | yes (with the most worker threads) | **gone** |
+### Verified Locked-Coordinate A/B Benchmark (Frame Gen OFF, DLSS 5 OFF, Warmed Pipelines)
 
-A slower RX 7000 card gives fewer frames; lower **Upscaler** to *FSR Performance* if
-yours struggles.
+2-run warmed averages at identical heavy-town coordinates (`x=-2139.20, y=-5542.18, z=5.08, heading=8.8`, locked noon clear weather, ~8,000–9,400 draws/frame, `PipeMaking=0`):
+
+| Metric | Last-Gen `ReVictory-RDNA3` (`0dd5d54`) | Stock Upstream (`74ff043`) | **This Build (`ReVictory-RDNA3`)** | **vs Last-Gen (`0dd5d54`)** | **vs Upstream (`74ff043`)** |
+|---|---:|---:|---:|---:|---:|
+| **DXIL Shader Cache (25,985 shaders)** | 935.63 MiB (loose) | 765.99 MiB (packed) | **763.65 MiB** (packed) | **-172.0 MiB (-18.4%)** | **-2.33 MiB (-0.30%)** |
+| **Heavy Town Idle — Avg FPS** | 22.17 FPS | 29.80 FPS | **30.10 FPS** | **+7.93 FPS (+35.8%)** | **+0.30 FPS (+1.0%)** |
+| **Heavy Town Idle — Frame Time** | 45.60 ms | 34.70 ms | **33.20 ms** | **-12.40 ms (-27.2%)** | **-1.50 ms (-4.3%)** |
+| **Heavy Town Idle — CPU Prep** | 15.50 ms | 10.40 ms | **9.00 ms** | **-6.50 ms (-41.9%)** | **-1.40 ms (-13.5%)** |
+| **Heavy Town Idle — Thin Stall** | 9.20 ms | 4.60 ms | **4.10 ms** | **-5.10 ms (-55.4%)** | **-0.50 ms (-10.9%)** |
+| **Heavy Town Idle — Slot Lock Waits** | 20.05 ms | ~0.0 ms | **~0.0 ms** | **-20.0 ms (-100%)** | ~0 |
+| **67 mph Streaming Cruise — Avg FPS** | 19.93 FPS | 23.40 FPS | **23.95 FPS** | **+4.02 FPS (+20.2%)** | **+0.55 FPS (+2.4%)** |
+| **67 mph Streaming Cruise — Frame Time** | 51.00 ms | 45.55 ms | **41.65 ms** | **-9.35 ms (-18.3%)** | **-3.90 ms (-8.6%)** |
+| **67 mph Streaming Cruise — CPU Prep** | 21.60 ms | 17.20 ms | **15.00 ms** | **-6.60 ms (-30.6%)** | **-2.20 ms (-12.8%)** |
+| **67 mph Streaming Cruise — Thin Stall** | 13.55 ms | 8.55 ms | **7.60 ms** | **-5.95 ms (-43.9%)** | **-0.95 ms (-11.1%)** |
+| **67 mph Streaming Cruise — Slot Lock Waits** | 36.80 ms | ~0.0 ms | **~0.0 ms** | **-36.8 ms (-100%)** | ~0 |
+| **On-Screen with AMD FSR Frame Gen ON** | ~40–44 FPS | ~47–60 FPS | **~48–60+ FPS** | **+8–16 FPS smoother** | **-3.9 ms cleaner cruise** |
+
+Full historical notes are in [docs/my-pc/README.md](docs/my-pc/README.md). A slower RX 7000 card gives fewer frames; lower **Upscaler** to *FSR Performance* if yours struggles.
 
 ## What is different in this version
 
@@ -39,10 +49,6 @@ Maintained by **VGLALALA** — built on **ReVIctory v0.5.0** with original **RDN
   - **PR #55 (`VICTORY_BCPACK_FAST_BC7=1`)**: BMI2 `pext` packed BC7 texture decoder (enabled by default in **Extra GPU optimizations**).
   - **PR #51 (`VICTORY_THIN_SPLIT=1`) & `VICTORY_LANE_CORE=1`**: included as opt-in switches for 12–16+ core CPUs (left off by default after locked A/B testing on an 8-core Ryzen 7 9800X3D showed they reduced `ThinStallMs` but increased game-thread CPU contention).
   - **PR #48** (BAR windows stay under VRAM residency line — fixes vanishing textures), **PR #41** (4 MiB root-view boundary fix — fixes black vehicle bodywork), and **PR #50** (FSR Native AA 100% preset).
-- **Verified Locked-Coordinate A/B Benchmark vs Stock Upstream (`ReTerryDavis/ReVIctory 74ff043`)** (RX 7900 XTX + Ryzen 7 9800X3D, 4K FSR 3.1 Balanced, Frame Gen OFF, DLSS 5 OFF, warmed pipelines, ~8,000–9,400 draws/frame):
-  - **Idle (`town_heavy_idle`)**: `34.70 ms → 33.20 ms` (**-4.3% frame time**), `PrepMs` `10.40 → 9.00 ms` (**-13.5%**), `29.80 → 30.10 FPS`
-  - **67 mph Streaming Cruise (`town_heavy_cruise`)**: `45.55 ms → 41.65 ms` (**-8.6% frame time**), `PrepMs` `17.20 → 15.00 ms` (**-12.8%**), `ThinStallMs` `8.55 → 7.60 ms` (**-11.1%**), `23.40 → 23.95 FPS`
-  - **DXIL Shader Pack (25,985 shaders)**: `803.19 MB → 800.75 MB` (**-2.44 MB / -0.30%**)
 - **DLSS 5 Neural Rendering on AMD Radeon (RDNA 3)**:
   - Dedicated **Settings → DLSS 5 Neural** tab in the v0.5.0 Tactical Slate launcher and live **F1** in-game controls, powered by [RedDukeDev's DLSS 5 runtime](https://github.com/RedDukeDev/dlss5-nr-amd-custom) over ZLUDA/HIP.
   - Uses **native AMD FSR** for Super Resolution and Frame Generation and **DLSS 5 exclusively for Neural Rendering** (in-frame HDR post-upscale with full depth, motion vectors, and exposure, an `IN_FRAME_SEEN` latch that prevents HDR↔SDR menu flicker, smooth 4-frame blending, and selectable **Default / Large / Small (Fastest)** network presets).

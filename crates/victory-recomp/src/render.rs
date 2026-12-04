@@ -33,6 +33,7 @@ pub const BIND_SHADER_PARAMS_RVA: usize = 0x4da_8bd0;
 pub const CLEAR_BOUND_SLOTS_RVA: usize = 0x4da_9ec0;
 pub const BIND_GFX_TABLES_RVA: usize = 0x248_c2a0;
 pub const BIND_CMP_TABLES_RVA: usize = 0x248_c6b0;
+pub const BIND_GFX_TABLES_ALT_RVA: usize = 0x003_2130;
 pub const INDIRECT_DRAW_DISPATCH_RVA: usize = 0x4e3_3e10;
 pub const INDIRECT_DRAW_OFFSET_RVA: usize = 0x555_e800;
 
@@ -50,7 +51,6 @@ const FRAME_STAMP_RVA: usize = 0xa94_37ac;
 
 const CLEAR_SRV_TRACKED_RVA: usize = 0x000_4430;
 const CLEAR_CBV_TRACKED_RVA: usize = 0x000_6b10;
-const FLUSH_STATE_LIGHT_RVA: usize = 0x003_2130;
 const FLUSH_STATE_FULL_RVA: usize = 0x003_2520;
 const CLEAR_SLOTS_PRE_RVA: usize = 0x4e8_aa10;
 const RELEASE_BOUND_SLOT_RVA: usize = 0x4da_9f50;
@@ -80,6 +80,11 @@ pub(crate) const BIND_GFX_TABLES_PROLOGUE: &[u8] = &[
 pub(crate) const BIND_CMP_TABLES_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0xb9, 0x48, 0x23, 0x01, 0x00, 0x48,
+];
+
+pub(crate) const BIND_GFX_TABLES_ALT_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0xa9, 0x28, 0x23, 0x01, 0x00, 0x48,
 ];
 
 pub(crate) const INDIRECT_DRAW_DISPATCH_PROLOGUE: &[u8] = &[
@@ -657,6 +662,209 @@ pub extern "win64" fn recomp_bind_cmp_descriptor_tables(ctx: *mut u8) {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. `vic_BindGraphicsDescriptorTablesAlt` (`+0x0032130`, FLUSH_STATE_LIGHT).
+//
+// Fast-path graphics descriptor/root-view/root-constant flusher used on every
+// draw and ExecuteIndirect when only table/root dirty bits are set. Collapses
+// the 7-hop ring allocator thunk (`+0x2484aa0`) into inline `bump_alloc_fast_inner`
+// and calls `tables::fill_graphics_direct` directly in Rust.
+
+#[inline(always)]
+fn adjust_gfx_packet_hdr(hdr: u32, extra_add: u32, stage_flags: u8) -> u32 {
+    let h = hdr.wrapping_add(extra_add);
+    if (h & 0xff00) < 0xe100 && (stage_flags & 3) != 0 {
+        h.wrapping_add(0x400)
+    } else {
+        h
+    }
+}
+
+#[inline(always)]
+unsafe fn emit_gfx_root_table(cmd_list: *mut u8, root_idx: u32, gpu_handle: u64) {
+    // SAFETY: exact D3D12.X graphics root-table packet encoding verified against
+    // `+0x00321ec..+0x0032296` and `+0x003222a..+0x00322e8`.
+    unsafe {
+        let cur = *(cmd_list.add(0x18) as *const *mut u8);
+        let end = *(cmd_list.add(0x30) as *const *mut u8);
+        if cur < end {
+            let mut hdr = *(cmd_list.add(0x144 + (root_idx as usize) * 4) as *const u32);
+            if hdr < 0x4000_0000 {
+                *cmd_list.add(0x140) = 1;
+            } else {
+                hdr = adjust_gfx_packet_hdr(hdr, 0, *cmd_list.add(0x548));
+            }
+            (cur as *mut u32).write(hdr);
+            (cur.add(4) as *mut u32).write(gpu_handle as u32);
+            (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(8));
+        } else {
+            let vt = *(cmd_list as *const *const usize);
+            let f: SetRootTableVtableFn = std::mem::transmute(*vt.add(0x120 / 8));
+            f(cmd_list, root_idx, gpu_handle);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn emit_gfx_root_view(cmd_list: *mut u8, root_idx: u32, gpu_va: u64, vtable_off: usize) -> bool {
+    // SAFETY: exact D3D12.X graphics root-view packet encoding verified against
+    // `+0x003230e..+0x003238c` (CBV) and `+0x00323b3..+0x0032425` (SRV).
+    unsafe {
+        let cur = *(cmd_list.add(0x18) as *const *mut u8);
+        let end = *(cmd_list.add(0x30) as *const *mut u8);
+        if cur < end {
+            let mut hdr = *(cmd_list.add(0x144 + (root_idx as usize) * 4) as *const u32);
+            if hdr < 0x4000_0000 {
+                *cmd_list.add(0x140) = 1;
+            } else {
+                hdr = adjust_gfx_packet_hdr(hdr, 0x100, *cmd_list.add(0x548));
+            }
+            (cur as *mut u32).write(hdr);
+            (cur.add(4) as *mut u64).write_unaligned(gpu_va);
+            (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(12));
+            false
+        } else {
+            let vt = *(cmd_list as *const *const usize);
+            let f: SetRootViewVtableFn = std::mem::transmute(*vt.add(vtable_off / 8));
+            f(cmd_list, root_idx, gpu_va);
+            true
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: usize) {
+    // SAFETY: verified instruction-for-instruction against `+0x0032130..+0x0032518`.
+    unsafe {
+        let pipe = *(ctx.add(0x12328) as *const *const u8);
+        let ring_ctx = ctx.add(0x12780);
+        let mut cmd_list = *(ctx.add(0x127c8) as *const *mut u8);
+        if cmd_list.is_null() {
+            let ensure: VoidCtxFn = std::mem::transmute(base + GFX_ENSURE_CMDLIST_RVA);
+            ensure(ring_ctx);
+            cmd_list = *(ctx.add(0x127c8) as *const *mut u8);
+        }
+
+        // 1. Bind up to 4 graphics root descriptor tables.
+        let tables_direct = super::tables::is_active();
+        let stride = *((base + DESC_STRIDE_RVA) as *const u32);
+        let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
+        let gpu_offset = *((base + DESC_GPU_OFFSET_RVA) as *const u64);
+
+        for i in 0..4usize {
+            let root_idx = *pipe.add(0x50 + i);
+            if root_idx == 0xff {
+                continue;
+            }
+            let layout = *(pipe.add(0x30 + i * 8) as *const *const u8);
+            let persistent = *(ctx.add(0x32160 + i * 8) as *const u64);
+            let table_dirty = ((dirty >> i) & 0x1011) != 0;
+            let cached = *(ctx.add(0x32180 + i * 8) as *const u64);
+
+            if table_dirty || cached == 0 {
+                let gpu_handle = if persistent != 0 {
+                    persistent
+                } else {
+                    let count = *(layout.add(8) as *const u16) as u32;
+                    if count == 0 {
+                        continue;
+                    }
+                    let bytes = count.wrapping_mul(stride);
+                    let mut cpu_ptr =
+                        super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
+                    if cpu_ptr.is_null() {
+                        let slow: RingAllocSlowFn = std::mem::transmute(base + GFX_ALLOC_SLOW_RVA);
+                        cpu_ptr = slow(ring_ctx, bytes, stride);
+                    }
+                    if tables_direct {
+                        super::tables::fill_graphics_direct(ring_ctx, layout, cpu_ptr);
+                    } else {
+                        let fill: FillTableFn =
+                            std::mem::transmute(base + super::tables::GFX_TABLE_FILL_RVA);
+                        fill(ring_ctx, layout, cpu_ptr);
+                    }
+                    (cpu_ptr as u64).wrapping_add(gpu_offset)
+                };
+                (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
+                let ridx = *pipe.add(0x50 + i) as u32;
+                emit_gfx_root_table(cmd_list, ridx, gpu_handle);
+            } else if (dirty & (1u64 << 16)) != 0 {
+                emit_gfx_root_table(cmd_list, root_idx as u32, cached);
+            }
+        }
+
+        // 2. Graphics root CBVs (bit 36 = 0x24).
+        if (dirty & (1u64 << 36)) != 0 {
+            let mut count = *pipe.add(0x59);
+            if count != 0 {
+                let mut k = 0usize;
+                while k < count as usize {
+                    let ridx = (*pipe.add(0x58) as usize + k) as u32;
+                    let gpu_va = *(ctx.add(0xda40 + k * 8) as *const u64);
+                    if emit_gfx_root_view(cmd_list, ridx, gpu_va, 0x160) {
+                        count = *pipe.add(0x59);
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        // 3. Graphics root SRVs (bit 37 = 0x25).
+        if (dirty & (1u64 << 37)) != 0 {
+            let mut count = *pipe.add(0x5b);
+            if count != 0 {
+                let mut k = 0usize;
+                while k < count as usize {
+                    let ridx = (*pipe.add(0x5a) as usize + k) as u32;
+                    let gpu_va = *(ctx.add(0xda80 + k * 8) as *const u64);
+                    if emit_gfx_root_view(cmd_list, ridx, gpu_va, 0x170) {
+                        count = *pipe.add(0x5b);
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        // 4. Graphics root 32-bit constants (bit 38 = 0x26).
+        if (dirty & (1u64 << 38)) != 0 {
+            let count = *pipe.add(0x57) as u32;
+            if count != 0 {
+                let ridx = *pipe.add(0x56) as u32;
+                let src = ctx.add(0x47a48) as *const u32;
+                let cur = *(cmd_list.add(0x18) as *const *mut u8);
+                let end = *(cmd_list.add(0x30) as *const *mut u8);
+                if cur < end {
+                    let mut hdr = *(cmd_list.add(0x144 + (ridx as usize) * 4) as *const u32);
+                    if hdr < 0x4000_0000 {
+                        *cmd_list.add(0x140) = 1;
+                    } else {
+                        let extra = match count {
+                            1 => 0,
+                            2 => 0x100,
+                            4 => 0x200,
+                            _ => 0x300,
+                        };
+                        hdr = adjust_gfx_packet_hdr(hdr, extra, *cmd_list.add(0x548));
+                    }
+                    let pkt = hdr.wrapping_add(count.wrapping_sub(1) << 16);
+                    (cur as *mut u32).write(pkt);
+                    std::ptr::copy_nonoverlapping(src, cur.add(4) as *mut u32, count as usize);
+                    (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(4 + (count as usize) * 4));
+                } else {
+                    let vt = *(cmd_list as *const *const usize);
+                    let set_consts: SetRootConstsVtableFn = std::mem::transmute(*vt.add(0x140 / 8));
+                    set_consts(cmd_list, ridx, count, src, 0);
+                }
+            }
+        }
+    }
+}
+
+pub extern "win64" fn recomp_bind_gfx_descriptor_tables_alt(ctx: *mut u8, dirty: u64) {
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe { bind_gfx_descriptor_tables_alt_inner(ctx, dirty, base) };
+}
+
+// ---------------------------------------------------------------------------
 // 4. `vic_IndirectDrawDispatch` (`+0x4e33e10`) &
 //    `vic_IndirectDrawOffset` (`+0x555e800`) — hot render-thread ExecuteIndirect
 //    frontends (#5 & #11 on render threads).
@@ -722,8 +930,7 @@ unsafe fn indirect_draw_flush_prefix(ctx: *mut u8, base: usize) -> *mut u8 {
             let p_hi = ctx.add(0x12528) as *mut u64;
             p_hi.write(p_hi.read() | d1);
             (ctx.add(0x12520) as *mut u64).write(0);
-            let light_flush: FlushStateFn = std::mem::transmute(base + FLUSH_STATE_LIGHT_RVA);
-            light_flush(ctx, flush_bits | d1);
+            bind_gfx_descriptor_tables_alt_inner(ctx, flush_bits | d1, base);
         }
 
         if (merged_lo & DIRTY_TABLE_BITS) != 0 {
@@ -812,6 +1019,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_bind_cmp_descriptor_tables as *const () as usize,
         },
         FunctionTarget {
+            name: "vic_BindGraphicsDescriptorTablesAlt",
+            offset: BIND_GFX_TABLES_ALT_RVA,
+            prologue: BIND_GFX_TABLES_ALT_PROLOGUE,
+            replacement: recomp_bind_gfx_descriptor_tables_alt as *const () as usize,
+        },
+        FunctionTarget {
             name: "vic_IndirectDrawDispatch",
             offset: INDIRECT_DRAW_DISPATCH_RVA,
             prologue: INDIRECT_DRAW_DISPATCH_PROLOGUE,
@@ -892,5 +1105,18 @@ mod tests {
         for i in 0..CLEAR_SLOTS_COUNT {
             assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
         }
+    }
+
+    #[test]
+    fn gfx_packet_hdr_adjustment_matches_title_rules() {
+        // Below 0xe100 with stage flag bits (&3) set -> +0x400.
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_d000, 0, 1), 0xc000_d400);
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_d000, 0x100, 2), 0xc000_d500);
+        // Stage flags clear -> no +0x400.
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_d000, 0, 0), 0xc000_d000);
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_d000, 0x100, 0x04), 0xc000_d100);
+        // At or above 0xe100 -> no +0x400 even with stage flags set.
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_e100, 0, 3), 0xc000_e100);
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_e000, 0x100, 3), 0xc000_e100);
     }
 }

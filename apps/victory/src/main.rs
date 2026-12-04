@@ -33,11 +33,19 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// D3D12 falls back to the in-box runtime, as before.
 #[cfg(windows)]
 mod agility {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     /// Must equal the minor version of the `D3D12Core.dll` shipped
     /// (Microsoft.Direct3D.D3D12 1.621.0 → 621).
+    const SDK_VERSION: u32 = 621;
+
+    /// Exported to `d3d12.dll`. Starts at `0` so hosts without a local
+    /// `D3D12\D3D12Core.dll` keep using the OS in-box runtime instead of
+    /// failing with `D3D12_ERROR_INVALID_REDIST` (`0x887E0003`); [`init`]
+    /// raises it to [`SDK_VERSION`] when a local `D3D12\D3D12Core.dll` exists.
     #[unsafe(no_mangle)]
     #[used]
-    pub static D3D12SDKVersion: u32 = 621;
+    pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(0);
 
     /// A `const char*` the runtime reads: the folder holding `D3D12Core.dll`.
     #[repr(transparent)]
@@ -48,6 +56,18 @@ mod agility {
     #[unsafe(no_mangle)]
     #[used]
     pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
+
+    /// Opts into the app-local Agility SDK only when `D3D12\D3D12Core.dll` is
+    /// present next to `victory.exe`. Must run before the first D3D12 call.
+    pub fn init() {
+        let has_local = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("D3D12").join("D3D12Core.dll")))
+            .is_some_and(|dll| dll.is_file());
+        if has_local {
+            D3D12SDKVersion.store(SDK_VERSION, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -269,6 +289,8 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    agility::init();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

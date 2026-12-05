@@ -390,6 +390,15 @@ pub(crate) struct MenuState {
     wardrobe_selected_outfit: u32,
     wardrobe_selected_item: u32,
     cheats_catalog_requested: bool,
+    /// Benchmark tools: the saved spots (read when the tab opens), the name a
+    /// new one gets, the typed position, the cash a test starts with, the
+    /// speed multiplier and fly speed chosen.
+    bench_spots: Option<Vec<super::feed::BenchSpot>>,
+    bench_spot_name: String,
+    bench_coords: [String; 4],
+    bench_cash: String,
+    bench_speed: u8,
+    bench_fly: u16,
 }
 
 impl Default for MenuState {
@@ -417,6 +426,12 @@ impl Default for MenuState {
             wardrobe_selected_outfit: 0,
             wardrobe_selected_item: 0,
             cheats_catalog_requested: false,
+            bench_spots: None,
+            bench_spot_name: String::new(),
+            bench_coords: Default::default(),
+            bench_cash: "100000".to_owned(),
+            bench_speed: 4,
+            bench_fly: 60,
         }
     }
 }
@@ -692,13 +707,16 @@ fn glass_row(
         .corner_radius(2.0)
         .inner_margin(Margin { left: 10, right: 10, top: 6, bottom: 6 })
         .show(ui, |ui| {
-            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            let row_w = (ui.available_width() - 2.0).max(160.0);
+            ui.set_width(row_w);
+            let left_max = (row_w - 176.0).max(110.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
+                    ui.set_max_width(left_max);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new(label).size(12.0).strong().color(TEXT));
+                        ui.add(egui::Label::new(RichText::new(label).size(12.0).strong().color(TEXT)).truncate());
                         if modified {
                             let (dot, _) = ui.allocate_exact_size(vec2(4.0, 4.0), Sense::hover());
                             ui.painter().rect_filled(dot, 0.0, ROSE);
@@ -708,7 +726,9 @@ fn glass_row(
                         }
                     });
                     if let Some((sub, col)) = subtitle {
-                        ui.label(RichText::new(sub).size(10.5).color(col));
+                        let clean = sub.replace('→', "->");
+                        ui.add(egui::Label::new(RichText::new(&clean).size(10.5).color(col)).truncate())
+                            .on_hover_text(clean);
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -729,10 +749,14 @@ fn glass_row(
 }
 
 fn kv(ui: &mut egui::Ui, key: &str, value: impl Into<String>, color: Color32) {
+    let val = value.into().replace('→', "->");
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(11.0).color(DIM));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value.into()).size(11.0).monospace().color(color));
+        let total_w = ui.available_width().max(120.0);
+        let key_resp = ui.label(RichText::new(key).size(11.0).color(DIM));
+        let val_w = (total_w - key_resp.rect.width() - 12.0).max(60.0);
+        ui.allocate_ui_with_layout(vec2(val_w, key_resp.rect.height().max(15.0)), Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(&val).size(11.0).monospace().color(color)).truncate())
+                .on_hover_text(&val);
         });
     });
 }
@@ -2082,10 +2106,632 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::EquipClothing { .. } => "Streams (if needed) and equips an outfit or individual clothing item live on your active character.",
         Cheat::RemoveClothing { .. } => "Removes the selected outfit or clothing item from your active character.",
         Cheat::RefreshCatalogs => "Re-scans the game's live vehicle, weather, and active character wardrobe catalogs.",
+        Cheat::Teleport { .. } => "Moves the player (or the player's vehicle) to a saved spot or typed world position.",
+        Cheat::SetCash(_) => "Sets the player's cash to exactly the amount typed.",
+        Cheat::SpeedBoost(_) => "Multiplies how far the player moves each frame, on foot and in vehicles.",
+        Cheat::Fly(_) => "Holds the player in the air and moves them with the arrow keys and Page Up / Page Down.",
+        Cheat::ResetTestState(_) => "Health full, wanted level 0, vehicle repaired and cash set: the state a test starts from.",
     }
 }
 
 const CHEAT_HOURS: [(u8, &str); 4] = [(6, "06:00"), (12, "12:00"), (18, "18:00"), (0, "00:00")];
+
+/// A panel of the benchmark tools (the vehicle spawner's look).
+fn tools_panel(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            add(ui);
+        });
+    ui.add_space(4.0);
+}
+
+/// Top-down tactical radar mini-map showing the player's live heading and
+/// clickable saved benchmark spots within 2 km.
+fn draw_bench_radar(
+    ui: &mut egui::Ui,
+    pose: Option<super::feed::PlayerPose>,
+    spots: &[super::feed::BenchSpot],
+    tp_ok: bool,
+) {
+    let size = vec2(92.0, 92.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter_at(rect);
+    let c = rect.center();
+    let r = rect.width() * 0.46;
+
+    // Radar backdrop & range rings.
+    p.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(10, 14, 20, 235));
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, BORDER_SUBTLE), egui::StrokeKind::Inside);
+    for frac in [0.35_f32, 0.68, 1.0] {
+        p.circle_stroke(c, r * frac, Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(80, 140, 160, 48)));
+    }
+    p.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(80, 140, 160, 38)));
+    p.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r)], Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(80, 140, 160, 38)));
+    p.text(pos2(c.x, rect.top() + 7.0), Align2::CENTER_CENTER, "N", FontId::proportional(9.0), TEAL);
+
+    // Saved spots plotted relative to the player (2 km full radius).
+    let mut hovered_spot: Option<(&super::feed::BenchSpot, f32)> = None;
+    let pointer = ui.ctx().pointer_hover_pos();
+    if let Some(pl) = pose {
+        let range = 2000.0_f32;
+        for s in spots {
+            let dx = s.x - pl.x;
+            let dy = s.y - pl.y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let scale = (dist / range).min(0.95);
+            let angle = dy.atan2(dx);
+            // World +X = East (+screen X), World +Y = North (-screen Y).
+            let pt = pos2(c.x + angle.cos() * r * scale, c.y - angle.sin() * r * scale);
+            let is_near = pointer.is_some_and(|mp| mp.distance(pt) <= 7.0);
+            let col = if is_near { AMBER } else { ROSE };
+            p.circle_filled(pt, if is_near { 4.2 } else { 3.0 }, col);
+            p.circle_stroke(pt, if is_near { 6.0 } else { 4.5 }, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110)));
+            if is_near {
+                hovered_spot = Some((s, dist));
+            }
+        }
+        // Player heading arrow (0 deg = +Y North, 90 deg = -X West).
+        let rad = pl.heading.to_radians();
+        let fwd = vec2(-rad.sin(), -rad.cos());
+        let right = vec2(rad.cos(), -rad.sin());
+        let tip = c + fwd * 9.0;
+        let bl = c - fwd * 5.0 - right * 5.5;
+        let br = c - fwd * 5.0 + right * 5.5;
+        let col = if pl.in_vehicle { AMBER } else { TEAL };
+        p.add(egui::Shape::convex_polygon(vec![tip, br, c - fwd * 2.0, bl], col, Stroke::new(1.0_f32, Color32::WHITE)));
+    } else {
+        p.circle_filled(c, 3.0, DIM);
+    }
+
+    if let Some((s, dist)) = hovered_spot {
+        resp.clone().on_hover_text(format!("{} ({:.0} m) - click to teleport", s.name, dist));
+        if resp.clicked() && tp_ok {
+            super::feed::request_cheat(super::feed::Cheat::teleport(s.x, s.y, s.z, s.heading));
+        }
+    } else {
+        resp.on_hover_text("Live radar (2 km range). Hover/click a pink pin to teleport.");
+    }
+}
+
+/// Compact row of painted status icon badges for active cheats.
+fn draw_cheat_status_strip(ui: &mut egui::Ui, god: bool, never_wanted: bool, vgod: bool, fly: bool, speed: bool) {
+    let items: [(&str, bool, Color32, u8); 5] = [
+        ("GOD", god, TEAL, 0),
+        ("NO COPS", never_wanted, BLUE_ACCENT, 1),
+        ("VEH GOD", vgod, AMBER, 2),
+        ("FLY", fly, ROSE, 3),
+        ("SPEED", speed, VIOLET_ACCENT, 4),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+        for (lbl, on, accent, kind) in items {
+            let (rect, _) = ui.allocate_exact_size(vec2(74.0, 24.0), Sense::hover());
+            let p = ui.painter_at(rect);
+            let bg = if on {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36)
+            } else {
+                Color32::from_rgba_unmultiplied(24, 28, 36, 180)
+            };
+            let stroke_col = if on { accent } else { BORDER_SUBTLE };
+            let fg = if on { accent } else { DIM };
+            p.rect_filled(rect, 3.0, bg);
+            p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
+            let ic = pos2(rect.left() + 12.0, rect.center().y);
+            match kind {
+                0 => {
+                    // Shield
+                    let pts = vec![
+                        pos2(ic.x, ic.y - 6.0),
+                        pos2(ic.x + 5.0, ic.y - 3.5),
+                        pos2(ic.x + 4.0, ic.y + 2.5),
+                        pos2(ic.x, ic.y + 6.0),
+                        pos2(ic.x - 4.0, ic.y + 2.5),
+                        pos2(ic.x - 5.0, ic.y - 3.5),
+                    ];
+                    p.add(egui::Shape::closed_line(pts, Stroke::new(1.4_f32, fg)));
+                }
+                1 => {
+                    // 5-point star outline
+                    let mut pts = Vec::with_capacity(10);
+                    for i in 0..10 {
+                        let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+                        let rad = if i % 2 == 0 { 6.0 } else { 2.6 };
+                        pts.push(pos2(ic.x + a.cos() * rad, ic.y + a.sin() * rad));
+                    }
+                    p.add(egui::Shape::closed_line(pts, Stroke::new(1.2_f32, fg)));
+                }
+                2 => {
+                    // Mini car silhouette
+                    let body = Rect::from_center_size(pos2(ic.x, ic.y + 1.0), vec2(11.0, 4.5));
+                    p.rect_filled(body, 1.5, fg);
+                    p.circle_filled(pos2(ic.x - 3.2, ic.y + 4.0), 1.8, fg);
+                    p.circle_filled(pos2(ic.x + 3.2, ic.y + 4.0), 1.8, fg);
+                }
+                3 => {
+                    // Wings
+                    p.line_segment([pos2(ic.x - 6.0, ic.y - 2.0), pos2(ic.x, ic.y + 2.0)], Stroke::new(1.6_f32, fg));
+                    p.line_segment([pos2(ic.x + 6.0, ic.y - 2.0), pos2(ic.x, ic.y + 2.0)], Stroke::new(1.6_f32, fg));
+                    p.line_segment([pos2(ic.x - 4.0, ic.y - 4.5), pos2(ic.x, ic.y - 1.0)], Stroke::new(1.2_f32, fg));
+                    p.line_segment([pos2(ic.x + 4.0, ic.y - 4.5), pos2(ic.x, ic.y - 1.0)], Stroke::new(1.2_f32, fg));
+                }
+                _ => {
+                    // Lightning bolt
+                    p.line_segment([pos2(ic.x + 1.0, ic.y - 6.0), pos2(ic.x - 3.0, ic.y + 0.5)], Stroke::new(1.6_f32, fg));
+                    p.line_segment([pos2(ic.x - 3.0, ic.y + 0.5), pos2(ic.x + 1.5, ic.y + 0.5)], Stroke::new(1.6_f32, fg));
+                    p.line_segment([pos2(ic.x + 1.5, ic.y + 0.5), pos2(ic.x - 1.5, ic.y + 6.0)], Stroke::new(1.6_f32, fg));
+                }
+            }
+            p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::LEFT_CENTER, lbl, FontId::proportional(9.5), fg);
+        }
+    });
+}
+
+/// Visual preview card with a crisp vector vehicle silhouette for the Vehicle Spawner.
+fn draw_vehicle_preview(ui: &mut egui::Ui, name: &str, class_name: &str, spawn_inside: bool) {
+    let w = (ui.available_width() - 2.0).max(160.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(12, 16, 24, 220));
+    p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, BORDER_SUBTLE), egui::StrokeKind::Inside);
+
+    let art = Rect::from_min_size(rect.min + vec2(6.0, 5.0), vec2(84.0, 44.0));
+    p.rect_filled(art, 2.0, Color32::from_rgba_unmultiplied(20, 26, 38, 220));
+    let cls = format!("{} {}", class_name, name).to_ascii_lowercase();
+    let cx = art.center().x;
+    let cy = art.center().y;
+    let body_col = TEAL;
+    let glass_col = Color32::from_rgba_unmultiplied(180, 235, 255, 190);
+    let wheel_col = Color32::from_rgb(230, 236, 245);
+
+    if cls.contains("heli") || cls.contains("chopper") || cls.contains("buzzard") || cls.contains("maverick") {
+        // Helicopter silhouette
+        p.line_segment([pos2(cx - 32.0, cy - 13.0), pos2(cx + 26.0, cy - 13.0)], Stroke::new(2.0_f32, wheel_col));
+        p.line_segment([pos2(cx - 3.0, cy - 13.0), pos2(cx - 3.0, cy - 6.0)], Stroke::new(2.0_f32, body_col));
+        p.rect_filled(Rect::from_center_size(pos2(cx - 4.0, cy), vec2(32.0, 14.0)), 6.0, body_col);
+        p.rect_filled(Rect::from_center_size(pos2(cx - 12.0, cy - 1.0), vec2(12.0, 7.0)), 3.0, glass_col);
+        p.line_segment([pos2(cx + 12.0, cy - 1.0), pos2(cx + 32.0, cy - 4.0)], Stroke::new(3.0_f32, body_col));
+        p.circle_stroke(pos2(cx + 33.0, cy - 5.0), 4.5, Stroke::new(1.4_f32, wheel_col));
+        p.line_segment([pos2(cx - 18.0, cy + 12.0), pos2(cx + 10.0, cy + 12.0)], Stroke::new(1.8_f32, wheel_col));
+    } else if cls.contains("plane") || cls.contains("jet") || cls.contains("hydra") || cls.contains("lazer") {
+        // Plane silhouette
+        let fuse = vec![
+            pos2(cx - 30.0, cy + 2.0),
+            pos2(cx + 28.0, cy - 1.0),
+            pos2(cx + 32.0, cy - 11.0),
+            pos2(cx + 22.0, cy - 3.0),
+            pos2(cx - 14.0, cy - 4.0),
+        ];
+        p.add(egui::Shape::convex_polygon(fuse, body_col, Stroke::NONE));
+        let wing = vec![pos2(cx - 6.0, cy), pos2(cx + 10.0, cy + 11.0), pos2(cx + 16.0, cy + 10.0), pos2(cx + 6.0, cy)];
+        p.add(egui::Shape::convex_polygon(wing, glass_col, Stroke::NONE));
+    } else if cls.contains("boat") || cls.contains("yacht") || cls.contains("jetmax") || cls.contains("dinghy") {
+        // Boat silhouette
+        let hull = vec![
+            pos2(cx - 32.0, cy + 1.0),
+            pos2(cx + 30.0, cy + 2.0),
+            pos2(cx + 24.0, cy + 10.0),
+            pos2(cx - 22.0, cy + 10.0),
+        ];
+        p.add(egui::Shape::convex_polygon(hull, body_col, Stroke::NONE));
+        let cabin = vec![pos2(cx - 10.0, cy + 1.0), pos2(cx + 2.0, cy - 8.0), pos2(cx + 18.0, cy - 8.0), pos2(cx + 22.0, cy + 1.0)];
+        p.add(egui::Shape::convex_polygon(cabin, glass_col, Stroke::NONE));
+        p.line_segment([pos2(cx - 34.0, cy + 14.0), pos2(cx + 34.0, cy + 14.0)], Stroke::new(1.4_f32, BLUE_ACCENT));
+    } else if cls.contains("motor") || cls.contains("bike") || cls.contains("cycle") || cls.contains("sanchez") || cls.contains("bati") {
+        // Motorcycle silhouette
+        p.circle_stroke(pos2(cx - 20.0, cy + 8.0), 8.5, Stroke::new(2.2_f32, wheel_col));
+        p.circle_stroke(pos2(cx + 20.0, cy + 8.0), 8.5, Stroke::new(2.2_f32, wheel_col));
+        p.line_segment([pos2(cx - 20.0, cy + 8.0), pos2(cx - 6.0, cy - 5.0)], Stroke::new(2.6_f32, body_col));
+        p.line_segment([pos2(cx - 6.0, cy - 5.0), pos2(cx + 14.0, cy - 2.0)], Stroke::new(3.2_f32, body_col));
+        p.line_segment([pos2(cx + 14.0, cy - 2.0), pos2(cx + 20.0, cy + 8.0)], Stroke::new(2.4_f32, body_col));
+        p.line_segment([pos2(cx - 9.0, cy - 10.0), pos2(cx - 4.0, cy - 5.0)], Stroke::new(2.0_f32, glass_col));
+    } else if cls.contains("truck") || cls.contains("commercial") || cls.contains("industrial") || cls.contains("van") || cls.contains("utility") {
+        // Truck / Van silhouette
+        p.rect_filled(Rect::from_min_max(pos2(cx - 32.0, cy - 11.0), pos2(cx + 10.0, cy + 8.0)), 2.0, body_col);
+        p.rect_filled(Rect::from_min_max(pos2(cx + 12.0, cy - 7.0), pos2(cx + 32.0, cy + 8.0)), 2.0, body_col);
+        p.rect_filled(Rect::from_min_max(pos2(cx + 18.0, cy - 5.0), pos2(cx + 30.0, cy + 1.0)), 1.0, glass_col);
+        p.circle_filled(pos2(cx - 20.0, cy + 10.0), 6.0, wheel_col);
+        p.circle_filled(pos2(cx + 20.0, cy + 10.0), 6.0, wheel_col);
+    } else if cls.contains("suv") || cls.contains("off-road") || cls.contains("offroad") {
+        // SUV silhouette
+        p.rect_filled(Rect::from_min_max(pos2(cx - 30.0, cy - 2.0), pos2(cx + 31.0, cy + 8.0)), 3.0, body_col);
+        let roof = vec![pos2(cx - 22.0, cy - 2.0), pos2(cx - 16.0, cy - 12.0), pos2(cx + 14.0, cy - 12.0), pos2(cx + 20.0, cy - 2.0)];
+        p.add(egui::Shape::convex_polygon(roof, body_col, Stroke::NONE));
+        let win = vec![pos2(cx - 17.0, cy - 3.0), pos2(cx - 13.0, cy - 10.0), pos2(cx + 12.0, cy - 10.0), pos2(cx + 16.0, cy - 3.0)];
+        p.add(egui::Shape::convex_polygon(win, glass_col, Stroke::NONE));
+        p.circle_filled(pos2(cx - 19.0, cy + 10.0), 6.2, wheel_col);
+        p.circle_filled(pos2(cx + 19.0, cy + 10.0), 6.2, wheel_col);
+    } else {
+        // Sleek sports/sedan car silhouette
+        let body = vec![
+            pos2(cx - 34.0, cy + 8.0),
+            pos2(cx - 33.0, cy + 1.0),
+            pos2(cx - 18.0, cy - 2.0),
+            pos2(cx - 7.0, cy - 10.0),
+            pos2(cx + 13.0, cy - 10.0),
+            pos2(cx + 24.0, cy - 1.0),
+            pos2(cx + 34.0, cy + 2.0),
+            pos2(cx + 34.0, cy + 8.0),
+        ];
+        p.add(egui::Shape::convex_polygon(body, body_col, Stroke::NONE));
+        let win = vec![pos2(cx - 13.0, cy - 2.0), pos2(cx - 5.0, cy - 8.5), pos2(cx + 11.0, cy - 8.5), pos2(cx + 19.0, cy - 2.0)];
+        p.add(egui::Shape::convex_polygon(win, glass_col, Stroke::NONE));
+        p.circle_filled(pos2(cx - 20.0, cy + 10.0), 5.8, wheel_col);
+        p.circle_filled(pos2(cx + 20.0, cy + 10.0), 5.8, wheel_col);
+        p.circle_filled(pos2(cx - 20.0, cy + 10.0), 2.5, Color32::from_rgb(20, 26, 36));
+        p.circle_filled(pos2(cx + 20.0, cy + 10.0), 2.5, Color32::from_rgb(20, 26, 36));
+    }
+
+    let tx = art.right() + 10.0;
+    let max_text_w = (rect.right() - tx - 8.0).max(60.0);
+    let galley_title = ui.painter().layout(name.to_owned(), FontId::proportional(12.0), TEXT, max_text_w);
+    p.galley(pos2(tx, rect.top() + 8.0), galley_title, TEXT);
+    let sub = format!(
+        "{}  ·  {}",
+        if class_name.is_empty() { "Vehicle" } else { class_name },
+        if spawn_inside { "Warp into driver seat" } else { "Spawn in front" }
+    );
+    let galley_sub = ui.painter().layout(sub, FontId::proportional(10.0), DIM, max_text_w);
+    p.galley(pos2(tx, rect.top() + 28.0), galley_sub, DIM);
+}
+
+/// Visual preview card with a garment silhouette for the Wardrobe section.
+fn draw_wardrobe_preview(ui: &mut egui::Ui, name: &str, category: &str, is_outfit: bool) {
+    let w = (ui.available_width() - 2.0).max(160.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(12, 16, 24, 220));
+    p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, BORDER_SUBTLE), egui::StrokeKind::Inside);
+
+    let art = Rect::from_min_size(rect.min + vec2(6.0, 5.0), vec2(52.0, 38.0));
+    p.rect_filled(art, 2.0, Color32::from_rgba_unmultiplied(24, 20, 34, 220));
+    let cx = art.center().x;
+    let cy = art.center().y;
+    let cat = format!("{} {}", category, name).to_ascii_lowercase();
+    let col = ROSE_TEXT;
+
+    if is_outfit {
+        // Full outfit silhouette
+        p.circle_filled(pos2(cx, cy - 11.0), 4.2, col);
+        p.rect_filled(Rect::from_center_size(pos2(cx, cy - 1.0), vec2(12.0, 12.0)), 2.5, col);
+        p.line_segment([pos2(cx - 3.0, cy + 5.0), pos2(cx - 4.0, cy + 15.0)], Stroke::new(3.2_f32, col));
+        p.line_segment([pos2(cx + 3.0, cy + 5.0), pos2(cx + 4.0, cy + 15.0)], Stroke::new(3.2_f32, col));
+    } else if cat.contains("hat") || cat.contains("cap") || cat.contains("helm") || cat.contains("head") {
+        // Cap / hat
+        p.circle_filled(pos2(cx - 2.0, cy + 1.0), 10.0, col);
+        p.rect_filled(Rect::from_min_max(pos2(cx - 14.0, cy + 1.0), pos2(cx + 16.0, cy + 6.0)), 2.0, col);
+    } else if cat.contains("glass") || cat.contains("shade") || cat.contains("eye") {
+        // Sunglasses
+        p.rect_filled(Rect::from_center_size(pos2(cx - 8.5, cy), vec2(12.0, 8.0)), 2.0, col);
+        p.rect_filled(Rect::from_center_size(pos2(cx + 8.5, cy), vec2(12.0, 8.0)), 2.0, col);
+        p.line_segment([pos2(cx - 2.5, cy - 1.0), pos2(cx + 2.5, cy - 1.0)], Stroke::new(2.0_f32, col));
+    } else if cat.contains("pant") || cat.contains("short") || cat.contains("leg") || cat.contains("jean") {
+        // Pants
+        p.rect_filled(Rect::from_min_max(pos2(cx - 8.0, cy - 13.0), pos2(cx + 8.0, cy - 6.0)), 1.0, col);
+        p.line_segment([pos2(cx - 4.5, cy - 6.0), pos2(cx - 5.5, cy + 13.0)], Stroke::new(5.0_f32, col));
+        p.line_segment([pos2(cx + 4.5, cy - 6.0), pos2(cx + 5.5, cy + 13.0)], Stroke::new(5.0_f32, col));
+    } else if cat.contains("shoe") || cat.contains("boot") || cat.contains("feet") || cat.contains("sneak") {
+        // Shoe profile
+        p.rect_filled(Rect::from_min_max(pos2(cx - 12.0, cy - 6.0), pos2(cx - 1.0, cy + 6.0)), 2.0, col);
+        p.rect_filled(Rect::from_min_max(pos2(cx - 12.0, cy + 1.0), pos2(cx + 14.0, cy + 9.0)), 3.0, col);
+    } else {
+        // Shirt / Jacket
+        p.rect_filled(Rect::from_center_size(pos2(cx, cy + 1.0), vec2(16.0, 22.0)), 2.0, col);
+        p.line_segment([pos2(cx - 8.0, cy - 8.0), pos2(cx - 16.0, cy + 1.0)], Stroke::new(5.0_f32, col));
+        p.line_segment([pos2(cx + 8.0, cy - 8.0), pos2(cx + 16.0, cy + 1.0)], Stroke::new(5.0_f32, col));
+    }
+
+    let tx = art.right() + 10.0;
+    let max_text_w = (rect.right() - tx - 8.0).max(60.0);
+    let galley_title = ui.painter().layout(name.to_owned(), FontId::proportional(11.5), TEXT, max_text_w);
+    p.galley(pos2(tx, rect.top() + 7.0), galley_title, TEXT);
+    let sub = if is_outfit { "Full outfit".to_owned() } else if category.is_empty() { "Clothing item".to_owned() } else { category.to_owned() };
+    let galley_sub = ui.painter().layout(sub, FontId::proportional(10.0), DIM, max_text_w);
+    p.galley(pos2(tx, rect.top() + 25.0), galley_sub, DIM);
+}
+
+/// Visual sky & weather icon card for the Weather section.
+fn draw_weather_preview(ui: &mut egui::Ui, weather_name: &str, locked: bool) {
+    let w = (ui.available_width() - 2.0).max(160.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 46.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(12, 16, 24, 220));
+    p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, BORDER_SUBTLE), egui::StrokeKind::Inside);
+
+    let art = Rect::from_min_size(rect.min + vec2(6.0, 5.0), vec2(60.0, 36.0));
+    let wn = weather_name.to_ascii_lowercase();
+    let sky_bg = if wn.contains("sun") || wn.contains("clear") {
+        Color32::from_rgba_unmultiplied(45, 36, 16, 230)
+    } else if wn.contains("thunder") || wn.contains("storm") {
+        Color32::from_rgba_unmultiplied(24, 18, 36, 230)
+    } else if wn.contains("rain") || wn.contains("drizzle") {
+        Color32::from_rgba_unmultiplied(14, 26, 38, 230)
+    } else {
+        Color32::from_rgba_unmultiplied(22, 28, 38, 230)
+    };
+    p.rect_filled(art, 2.0, sky_bg);
+    let cx = art.center().x;
+    let cy = art.center().y;
+
+    if wn.contains("sun") || wn.contains("clear") {
+        p.circle_filled(pos2(cx, cy), 7.5, AMBER);
+        for i in 0..8 {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+            p.line_segment(
+                [pos2(cx + a.cos() * 10.0, cy + a.sin() * 10.0), pos2(cx + a.cos() * 13.5, cy + a.sin() * 13.5)],
+                Stroke::new(1.5_f32, AMBER),
+            );
+        }
+    } else if wn.contains("thunder") || wn.contains("storm") {
+        p.circle_filled(pos2(cx - 7.0, cy - 3.0), 7.0, DIM);
+        p.circle_filled(pos2(cx + 3.0, cy - 5.0), 8.5, DIM);
+        p.circle_filled(pos2(cx + 11.0, cy - 2.0), 6.0, DIM);
+        p.line_segment([pos2(cx + 1.0, cy + 1.0), pos2(cx - 3.0, cy + 8.0)], Stroke::new(2.0_f32, AMBER));
+        p.line_segment([pos2(cx - 3.0, cy + 8.0), pos2(cx + 2.0, cy + 8.0)], Stroke::new(2.0_f32, AMBER));
+        p.line_segment([pos2(cx + 2.0, cy + 8.0), pos2(cx - 2.0, cy + 14.0)], Stroke::new(2.0_f32, AMBER));
+    } else if wn.contains("rain") || wn.contains("drizzle") || wn.contains("clearing") {
+        p.circle_filled(pos2(cx - 7.0, cy - 4.0), 7.0, TEXT);
+        p.circle_filled(pos2(cx + 3.0, cy - 6.0), 8.0, TEXT);
+        p.circle_filled(pos2(cx + 11.0, cy - 3.0), 5.5, TEXT);
+        for dx in [-8.0_f32, 0.0, 8.0] {
+            p.line_segment([pos2(cx + dx, cy + 4.0), pos2(cx + dx - 3.0, cy + 12.0)], Stroke::new(1.5_f32, BLUE_ACCENT));
+        }
+    } else if wn.contains("fog") || wn.contains("smog") || wn.contains("mist") {
+        for dy in [-6.0_f32, 0.0, 6.0] {
+            p.line_segment([pos2(cx - 16.0, cy + dy), pos2(cx + 16.0, cy + dy)], Stroke::new(2.2_f32, DIM));
+        }
+    } else if wn.contains("snow") || wn.contains("blizzard") {
+        for i in 0..3 {
+            let a = (i as f32) * std::f32::consts::PI / 3.0;
+            p.line_segment(
+                [pos2(cx - a.cos() * 10.0, cy - a.sin() * 10.0), pos2(cx + a.cos() * 10.0, cy + a.sin() * 10.0)],
+                Stroke::new(1.6_f32, Color32::WHITE),
+            );
+        }
+    } else {
+        p.circle_filled(pos2(cx - 8.0, cy + 2.0), 7.0, TEXT);
+        p.circle_filled(pos2(cx + 1.0, cy - 2.0), 9.0, TEXT);
+        p.circle_filled(pos2(cx + 11.0, cy + 2.0), 6.5, TEXT);
+    }
+
+    let tx = art.right() + 10.0;
+    let max_text_w = (rect.right() - tx - 8.0).max(60.0);
+    let galley_title = ui.painter().layout(weather_name.to_owned(), FontId::proportional(11.5), TEXT, max_text_w);
+    p.galley(pos2(tx, rect.top() + 7.0), galley_title, TEXT);
+    let sub = if locked { "Weather locked for consistent benchmarks" } else { "Dynamic weather cycle" };
+    let galley_sub = ui.painter().layout(sub.to_owned(), FontId::proportional(10.0), if locked { ROSE_TEXT } else { DIM }, max_text_w);
+    p.galley(pos2(tx, rect.top() + 24.0), galley_sub, if locked { ROSE_TEXT } else { DIM });
+}
+
+/// The Cheats tab's benchmark tools: where the player is, saved spots and
+/// typed coordinates to teleport to, short hops, a speed multiplier, fly
+/// mode, an unattended-test preset (god mode, never wanted, vehicle god
+/// mode), the cash a test starts with and a reset to that state.
+fn bench_tools(
+    ui: &mut egui::Ui,
+    state: &mut MenuState,
+    inspector: &mut InspectorInfo,
+    allowed_of: &dyn Fn(super::feed::Cheat) -> Result<(), String>,
+) {
+    use super::feed::{self, BenchSpot, Cheat};
+    section_label(ui, "Benchmark tools");
+    let tp_ok = allowed_of(Cheat::teleport(0.0, 0.0, 0.0, None)).is_ok();
+    let pose = feed::player_pose();
+    let spots = state.bench_spots.get_or_insert_with(feed::bench_spots).clone();
+
+    // Where the player is (with live tactical radar), and saving it as a spot.
+    tools_panel(ui, |ui| {
+        ui.horizontal(|ui| {
+            draw_bench_radar(ui, pose, &spots, tp_ok);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                match pose {
+                    Some(p) => {
+                        ui.label(
+                            RichText::new(format!("X {:.1}  Y {:.1}  Z {:.1}", p.x, p.y, p.z))
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Heading {:.0} deg{}",
+                                p.heading,
+                                if p.in_vehicle { " (in vehicle)" } else { " (on foot)" }
+                            ))
+                            .size(10.5)
+                            .color(if p.in_vehicle { AMBER } else { TEAL }),
+                        );
+                    }
+                    None => {
+                        ui.label(RichText::new("Player position").size(11.5).strong().color(TEXT));
+                        ui.label(RichText::new("Not in the world yet").size(10.5).color(DIM));
+                    }
+                };
+                ui.add(egui::TextEdit::singleline(&mut state.bench_spot_name).hint_text("Spot name...").desired_width(170.0));
+                ui.horizontal_wrapped(|ui| {
+                    if chip_button(ui, "Save spot", false, pose.is_some()).clicked()
+                        && let Some(p) = pose
+                    {
+                        let mut all = spots.clone();
+                        let name = match state.bench_spot_name.trim() {
+                            "" => format!("spot_{}", all.len() + 1),
+                            n => n.to_owned(),
+                        };
+                        all.retain(|s| s.name != name);
+                        all.push(BenchSpot { name: name.clone(), x: p.x, y: p.y, z: p.z, heading: Some(p.heading) });
+                        let text = match feed::save_bench_spots(&all) {
+                            Ok(()) => format!("Saved '{name}' (scripts\\bench.ps1 uses it too)."),
+                            Err(e) => format!("Could not save: {e}"),
+                        };
+                        feed::cheat_outcome(Cheat::teleport(0.0, 0.0, 0.0, None), super::feed::Outcome::Applied, text);
+                        state.bench_spots = Some(all);
+                        state.bench_spot_name.clear();
+                    }
+                    if chip_button(ui, "Copy", false, pose.is_some()).clicked()
+                        && let Some(p) = pose
+                    {
+                        ui.ctx().copy_text(format!("x = {:.2}\ny = {:.2}\nz = {:.2}\nheading = {:.1}", p.x, p.y, p.z, p.heading));
+                    }
+                    if chip_button(ui, "Reload", false, true).clicked() {
+                        state.bench_spots = Some(feed::bench_spots());
+                    }
+                });
+            });
+        });
+    });
+
+    // Saved spots.
+    tools_panel(ui, |ui| {
+        ui.label(RichText::new(format!("Saved spots ({})", spots.len())).size(11.0).strong().color(DIM));
+        if spots.is_empty() {
+            ui.label(RichText::new("None yet: stand somewhere and press Save spot.").size(11.0).color(DIM));
+        }
+        let mut remove: Option<String> = None;
+        egui::ScrollArea::vertical().id_salt("bench spots").max_height(150.0).show(ui, |ui| {
+            for s in &spots {
+                ui.horizontal(|ui| {
+                    if chip_button(ui, "Go", true, tp_ok).clicked() {
+                        feed::request_cheat(Cheat::teleport(s.x, s.y, s.z, s.heading));
+                    }
+                    ui.add(egui::Label::new(RichText::new(&s.name).size(11.5).strong().color(TEXT)).truncate());
+                    ui.label(RichText::new(format!("({:.0}, {:.0}, {:.0})", s.x, s.y, s.z)).size(10.5).color(DIM));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if chip_button(ui, "X", false, true).on_hover_text("Delete this spot").clicked() {
+                            remove = Some(s.name.clone());
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(name) = remove {
+            let all: Vec<BenchSpot> = spots.iter().filter(|s| s.name != name).cloned().collect();
+            let _ = feed::save_bench_spots(&all);
+            state.bench_spots = Some(all);
+        }
+    });
+
+    // Typed coordinates and short hops.
+    tools_panel(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (i, hint) in ["X", "Y", "Z", "Hdg"].iter().enumerate() {
+                ui.add(egui::TextEdit::singleline(&mut state.bench_coords[i]).hint_text(*hint).desired_width(if i == 3 { 48.0 } else { 62.0 }));
+            }
+            let parse = |s: &str| s.trim().parse::<f32>().ok();
+            let typed = (parse(&state.bench_coords[0]), parse(&state.bench_coords[1]), parse(&state.bench_coords[2]));
+            let can = tp_ok && typed.0.is_some() && typed.1.is_some();
+            if chip_button(ui, "Teleport", true, can).clicked()
+                && let (Some(x), Some(y)) = (typed.0, typed.1)
+            {
+                // Without a Z: the player's own height plus a little, to land.
+                let z = typed.2.or(pose.map(|p| p.z + 2.0)).unwrap_or(100.0);
+                feed::request_cheat(Cheat::teleport(x, y, z, parse(&state.bench_coords[3])));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (label, ahead, up) in [("Fwd 25m", 25.0f32, 0.0f32), ("Fwd 100m", 100.0, 0.0), ("Fwd 500m", 500.0, 2.0), ("Up 50m", 0.0, 50.0)] {
+                if chip_button(ui, label, false, tp_ok && pose.is_some()).clicked()
+                    && let Some(p) = pose
+                {
+                    let (s, c) = p.heading.to_radians().sin_cos();
+                    feed::request_cheat(Cheat::teleport(p.x - s * ahead, p.y + c * ahead, p.z + up, None));
+                }
+            }
+        });
+    });
+
+    // Moving fast: speed multiplier and fly mode.
+    let speed_on = feed::speed_boost() > 1;
+    let fly_on = feed::fly_speed() > 0;
+    tools_panel(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut on = speed_on;
+            if ui.add_enabled(tp_ok, |ui: &mut egui::Ui| vice_toggle(ui, &mut on)).changed() {
+                feed::request_cheat(Cheat::SpeedBoost(if on { state.bench_speed } else { 1 }));
+            }
+            ui.label(RichText::new("Speed multiplier").size(11.5).color(if speed_on { TEXT } else { DIM }));
+            let r = ui.add(egui::Slider::new(&mut state.bench_speed, 2..=20).suffix("x"));
+            if r.drag_stopped() && speed_on {
+                feed::request_cheat(Cheat::SpeedBoost(state.bench_speed));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut on = fly_on;
+            if ui.add_enabled(tp_ok, |ui: &mut egui::Ui| vice_toggle(ui, &mut on)).changed() {
+                feed::request_cheat(Cheat::Fly(if on { state.bench_fly } else { 0 }));
+            }
+            ui.label(RichText::new("Fly mode").size(11.5).color(if fly_on { TEXT } else { DIM }));
+            let r = ui.add(egui::Slider::new(&mut state.bench_fly, 10..=400).suffix(" m/s"));
+            if r.drag_stopped() && fly_on {
+                feed::request_cheat(Cheat::Fly(state.bench_fly));
+            }
+        });
+        ui.label(
+            RichText::new("Fly (F10): Up/Down move, Left/Right turn, PgUp/PgDn altitude, Shift x4. Ctrl+] cycles spots.")
+                .size(10.5)
+                .color(DIM),
+        );
+    });
+
+    // Unattended tests and the state a test starts from.
+    let afk = feed::god_mode() && feed::never_wanted() && feed::vehicle_god_mode();
+    let afk_ok = allowed_of(Cheat::GodMode(false)).is_ok() && allowed_of(Cheat::NeverWanted(false)).is_ok();
+    let cash_ok = allowed_of(Cheat::SetCash(0)).is_ok();
+    let reset_ok = allowed_of(Cheat::ResetTestState(0)).is_ok();
+    let active = glass_row(
+        ui,
+        state,
+        "cheat.bench_afk",
+        "AFK test mode",
+        Some(("God mode, never wanted and vehicle god mode together", DIM)),
+        None,
+        afk,
+        |ui| {
+            let mut on = afk;
+            ui.add_enabled_ui(afk_ok, |ui| {
+                if vice_toggle(ui, &mut on).changed() {
+                    feed::request_cheat(Cheat::GodMode(on));
+                    feed::request_cheat(Cheat::NeverWanted(on));
+                    feed::request_cheat(Cheat::VehicleGodMode(on));
+                }
+            });
+        },
+    );
+    if active {
+        *inspector = InspectorInfo {
+            title: "AFK Test Mode".to_owned(),
+            body: "For tests left running unattended: the player's health is refilled ten times a second, the wanted level is kept at 0 and the current vehicle repaired on every tick.".to_owned(),
+            reset_entry: None,
+        };
+    }
+    tools_panel(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Cash $").size(11.5).color(TEXT));
+            ui.add(egui::TextEdit::singleline(&mut state.bench_cash).desired_width(96.0));
+            let dollars = state.bench_cash.trim().replace([',', '_'], "").parse::<i64>().ok().filter(|d| (0..=2_000_000_000).contains(d));
+            if chip_button(ui, "Set cash", false, cash_ok && dollars.is_some()).clicked()
+                && let Some(d) = dollars
+            {
+                feed::request_cheat(Cheat::SetCash(d));
+            }
+            if chip_button(ui, "Reset test state", true, reset_ok && dollars.is_some())
+                .on_hover_text("Health full, wanted level 0, vehicle repaired, cash set to this amount")
+                .clicked()
+                && let Some(d) = dollars
+            {
+                feed::request_cheat(Cheat::ResetTestState(d));
+            }
+            if let Some(c) = feed::player_cash() {
+                ui.label(RichText::new(format!("now ${c}")).size(10.5).color(DIM));
+            }
+        });
+    });
+}
 
 fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
     use super::feed::{Cheat, Outcome};
@@ -2123,9 +2769,23 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     }
 
     // ------------------------------------------------------------------------
+    // 0. Benchmark tools
+    // ------------------------------------------------------------------------
+    bench_tools(ui, state, inspector, &allowed_of);
+
+    // ------------------------------------------------------------------------
     // 1. Player & Wanted
     // ------------------------------------------------------------------------
     section_label(ui, "Player & Wanted");
+    draw_cheat_status_strip(
+        ui,
+        super::feed::god_mode(),
+        super::feed::never_wanted(),
+        super::feed::vehicle_god_mode(),
+        super::feed::fly_speed() > 0,
+        super::feed::speed_boost() > 1,
+    );
+    ui.add_space(4.0);
 
     let god_ok = allowed_of(Cheat::GodMode(false)).is_ok();
     let mut god = super::feed::god_mode();
@@ -2176,13 +2836,13 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     let up_ok = allowed_of(Cheat::WantedUp).is_ok();
     let down_ok = allowed_of(Cheat::WantedDown).is_ok();
     let quick_active = glass_row(ui, state, "cheat.quick_player", "Quick actions", None, None, false, |ui| {
-        if chip_button(ui, "+1 ★", false, up_ok).clicked() {
+        if chip_button(ui, "+1*", false, up_ok).clicked() {
             super::feed::request_cheat(Cheat::WantedUp);
         }
-        if chip_button(ui, "-1 ★", false, down_ok).clicked() {
+        if chip_button(ui, "-1*", false, down_ok).clicked() {
             super::feed::request_cheat(Cheat::WantedDown);
         }
-        if chip_button(ui, "Clear ★", false, clear_ok).clicked() {
+        if chip_button(ui, "Clear", false, clear_ok).clicked() {
             super::feed::request_cheat(Cheat::ClearWanted);
         }
         if chip_button(ui, "+$100K", false, cash_ok).clicked() {
@@ -2291,6 +2951,13 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
                     }
                 });
 
+            // Visual silhouette preview card for the selected vehicle
+            if let Some(v) = filtered_vehicles.iter().find(|v| v.hash == state.veh_selected_hash) {
+                draw_vehicle_preview(ui, &v.display_label(), &v.class_name, state.veh_spawn_inside);
+            } else {
+                draw_vehicle_preview(ui, &selected_veh_label, "", state.veh_spawn_inside);
+            }
+
             // Row 3: Spawn in Vehicle toggle + Spawn button
             ui.horizontal(|ui| {
                 vice_toggle(ui, &mut state.veh_spawn_inside);
@@ -2303,7 +2970,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
                             warp_in: state.veh_spawn_inside,
                         });
                     }
-                    if chip_button(ui, "↻", false, allowed_of(Cheat::RefreshCatalogs).is_ok()).on_hover_text("Refresh live catalogs").clicked() {
+                    if chip_button(ui, "Refresh", false, allowed_of(Cheat::RefreshCatalogs).is_ok()).on_hover_text("Refresh live catalogs").clicked() {
                         super::feed::request_cheat(Cheat::RefreshCatalogs);
                     }
                 });
@@ -2503,10 +3170,17 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
                     }
                 });
 
+            // Visual garment preview card
+            if let Some(e) = cur_pos.and_then(|i| list.get(i)) {
+                draw_wardrobe_preview(ui, &e.name, &e.category, is_outfit);
+            } else {
+                draw_wardrobe_preview(ui, &sel_label, "", is_outfit);
+            }
+
             // Live Prev / Next / Equip / Remove row
             ui.horizontal(|ui| {
                 let has_items = !list.is_empty();
-                if chip_button(ui, "‹ Prev", false, equip_ok && has_items).clicked()
+                if chip_button(ui, "< Prev", false, equip_ok && has_items).clicked()
                     && let Some(pos) = cur_pos
                 {
                     let next_idx = if pos == 0 { list.len() - 1 } else { pos - 1 };
@@ -2514,7 +3188,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
                     *selected_hash = h;
                     super::feed::request_cheat(Cheat::EquipClothing { hash: h, is_outfit });
                 }
-                if chip_button(ui, "Next ›", false, equip_ok && has_items).clicked()
+                if chip_button(ui, "Next >", false, equip_ok && has_items).clicked()
                     && let Some(pos) = cur_pos
                 {
                     let next_idx = (pos + 1) % list.len();
@@ -2556,6 +3230,8 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         });
 
     let mut weather_lock = state.weather_lock;
+    draw_weather_preview(ui, &active_weather_name, weather_cat.locked);
+    ui.add_space(4.0);
     let weather_active = glass_row(
         ui,
         state,

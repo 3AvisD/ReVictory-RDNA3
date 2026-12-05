@@ -122,6 +122,28 @@ const ITEMDB_LABEL_NAME: u32 = 0x7318_6832;
 const PLAYER_INVENTORY: usize = 0x2ed_e700;
 const CASH_IN: usize = 0x2ee_6510;
 const CASH_ITEM: u32 = 0x7c40_7083;
+/// `+0xb1ef00(inventory, item, area)`: an item's count in an area, by a walk
+/// of the area's containers with a closure (`CASH_COUNT_CALLBACK`).
+const CASH_WALK: usize = 0x0b1_ef00;
+/// `+0x2ecb9f0(capture, node, x)`: the count walk's callback; it looks up the
+/// item's entry in the node (`CASH_ENTRY_LOOKUP`) and adds `[entry + 0x18]`.
+const CASH_COUNT_CALLBACK: usize = 0x2ec_b9f0;
+/// `+0x2eb6ca0(container, slot, item, x)`: an item's entry in a container.
+const CASH_ENTRY_LOOKUP: usize = 0x2eb_6ca0;
+/// `+0x2ec0bd0(manager, inventory id)`: the inventory's record.
+const INVENTORY_RECORD: usize = 0x2ec_0bd0;
+/// `[+0xa922bd8]`: the inventory manager.
+const INVENTORY_MANAGER: usize = 0xa92_2bd8;
+/// `+0x129270(a, b)`: whether an inventory record is live.
+const INVENTORY_LIVE: usize = 0x12_9270;
+/// `+0x3338d40(area)`: an inventory area by its hash.
+const INVENTORY_AREA: usize = 0x333_8d40;
+/// `+0x2eb7360(record, area, closure)`: the walk of an area's containers.
+const INVENTORY_WALK: usize = 0x2eb_7360;
+/// `+0x8d04c0`: the closure copy the count walk gives (16 bytes).
+const COPY_16_BYTES: usize = 0x8d_04c0;
+/// An item entry's count (`i64`).
+const ENTRY_COUNT: usize = 0x18;
 const CASH_AREAS: [u32; 2] = [0x96f2_de61, 0x545a_a73a];
 const GRANT_REWARD: usize = 0x1bd_fa40;
 const REWARD_REQUEST: usize = 0x670_ed20;
@@ -155,7 +177,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 64] = [
+const CHECKS: [Check; 67] = [
     // Task queue & closure helpers
     Check {
         what: "task queue",
@@ -393,6 +415,17 @@ const CHECKS: [Check; 64] = [
     Check { what: "player inventory", at: PLAYER_INVENTORY, hex: "488b053187c7074885c0740b8b889c000000e959ed5ffd31c0c3" },
     Check { what: "cash count", at: CASH_IN, hex: "564883ec2089d689ca488b0db8c6a307e8aba6fdff4889c189f24883c4205ee90c000000" },
     Check { what: "cash item", at: 0x2ee_6540, hex: "4189d0ba8370407ce9b389c3fd" },
+    // Benchmark tools: the item walk of the cash count (its calls name the
+    // inventory check, the area lookup, the walk and the closure copy) and its
+    // callback (the entry lookup, the count at +0x18).
+    Check {
+        what: "cash walk",
+        at: CASH_WALK,
+        hex: "5657534881eca00000004889ce8954242c48c7442430000000004489c78b490c488b5610e847a360ff85c0747189f9e80c9e81024885c07465488d7c24474883e7f07411488d4c242c488d54243048890f48895708488d0d94ca3a02488d5c24384c8d055815dbff488d1511544eff48894b504c894358488953604889f14889c24989d8e8d783390248",
+    },
+    Check { what: "cash entry", at: CASH_COUNT_CALLBACK, hex: "564883ec20488b014889ce488b4a080fb752104589c1448b00e892b2feff4885c0740b488b4018488b" },
+    // Benchmark tools: `CEntity::SetMatrix` called through the vtable (as `bench`).
+    Check { what: "entity set matrix", at: 0x33b_d001, hex: "488b03488d56104889d941b00141b101c644242001ff9070010000" },
     Check {
         what: "reward grant",
         at: GRANT_REWARD,
@@ -471,6 +504,22 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             "copy 12 bytes",
         ],
         Cheat::RemoveClothing { .. } => &["clothing remove item", "clothing remove outfit"],
+        Cheat::Teleport { .. } | Cheat::SpeedBoost(_) | Cheat::Fly(_) => &["player world pos", "entity set matrix"],
+        Cheat::SetCash(_) => &["player inventory", "cash count", "cash item", "cash walk", "cash entry"],
+        Cheat::ResetTestState(_) => &[
+            "heal cheat",
+            "heal guard",
+            "health refill",
+            "health component",
+            "health values",
+            "set wanted level",
+            "wanted component",
+            "player inventory",
+            "cash count",
+            "cash item",
+            "cash walk",
+            "cash entry",
+        ],
         Cheat::RefreshCatalogs => &[
             "vehicle metadata store",
             "localized text",
@@ -933,6 +982,7 @@ pub(crate) fn start(base: usize) {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("victory-title-cheats".into()).spawn(move || {
             std::thread::sleep(Duration::from_secs(1));
+            crate::bench::tools_start(base);
             let allowed = verify(base);
             let bad: Vec<String> = allowed.iter().filter_map(|(c, a)| a.as_ref().err().map(|why| format!("{}: {why}", c.label()))).collect();
             if bad.is_empty() {
@@ -1017,7 +1067,10 @@ fn millis_since_start() -> u64 {
 }
 
 fn tick_due() -> bool {
-    millis_since_start().saturating_sub(TICK_LAST.load(Relaxed)) >= TICK_EVERY.as_millis() as u64
+    // God mode refills every 100 ms: a test left running unattended should
+    // not end in a death between two refills.
+    let every = if GOD.load(Relaxed) { Duration::from_millis(100) } else { TICK_EVERY };
+    millis_since_start().saturating_sub(TICK_LAST.load(Relaxed)) >= every.as_millis() as u64
 }
 
 fn is_allowed(allowed: &[(Cheat, Result<(), String>)], cheat: Cheat) -> Result<(), String> {
@@ -1201,6 +1254,8 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             | Cheat::NeverWanted(false)
             | Cheat::VehicleGodMode(false)
             | Cheat::RefreshCatalogs
+            | Cheat::SpeedBoost(_)
+            | Cheat::Fly(_)
     );
     if ped == 0 && needs_ped {
         return Err("No player in the world yet (the game's player pointer is empty).".to_owned());
@@ -1305,6 +1360,191 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::EquipClothing { hash, is_outfit } => equip_clothing(base, ped, hash, is_outfit),
         Cheat::RemoveClothing { hash, is_outfit } => remove_clothing(base, ped, hash, is_outfit),
         Cheat::RefreshCatalogs => Ok(refresh_all_catalogs(base, true)),
+        // Teleport, speed and fly all move the player through the bench
+        // module's own byte-checked SetMatrix hook; without it speed and fly
+        // would say "on" and do nothing.
+        Cheat::Teleport { .. } | Cheat::SpeedBoost(2..) | Cheat::Fly(1..) if !crate::bench::tools_teleport_ok() => {
+            Err("Not available: the player-move hook did not match this build.".to_owned())
+        }
+        Cheat::Teleport { .. } => {
+            let (x, y, z, heading) = cheat.teleport_target().ok_or("no position")?;
+            if !(x.is_finite() && y.is_finite() && z.is_finite()) || x.abs() > 1.0e6 || y.abs() > 1.0e6 || z.abs() > 1.0e5 {
+                return Err(format!("Not a world position: ({x}, {y}, {z})."));
+            }
+            crate::bench::tools_teleport(x, y, z, heading).map(|_| match heading {
+                Some(h) => format!("Teleported to ({x:.1}, {y:.1}, {z:.1}), heading {h:.0}."),
+                None => format!("Teleported to ({x:.1}, {y:.1}, {z:.1})."),
+            })
+        }
+        Cheat::SpeedBoost(times) => {
+            feed::set_speed_boost(times);
+            Ok(if times > 1 { format!("Speed x{times} on foot and in vehicles.") } else { "Speed multiplier off.".to_owned() })
+        }
+        Cheat::Fly(speed) => {
+            feed::set_fly_speed(speed);
+            Ok(if speed > 0 {
+                format!("Fly mode at {speed} m/s: arrow keys move and turn, Page Up/Down climb and sink, Shift x4.")
+            } else {
+                "Fly mode off.".to_owned()
+            })
+        }
+        Cheat::SetCash(dollars) => set_cash(base, dollars),
+        Cheat::ResetTestState(dollars) => reset_test_state(base, dollars),
+    }
+}
+
+/// The state a test begins from: health full, no wanted level, the current
+/// vehicle repaired, the cash set to `dollars` (each part said, none stops
+/// the others).
+fn reset_test_state(base: usize, dollars: i64) -> Result<String, String> {
+    let mut said = Vec::new();
+    for cheat in [Cheat::Heal, Cheat::ClearWanted] {
+        match apply(base, cheat) {
+            Ok(_) => said.push(cheat.label().to_owned()),
+            Err(why) => said.push(format!("{}: {why}", cheat.label())),
+        }
+    }
+    let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+    if vehicle != 0 && is_allowed(ALLOWED.get().map_or(&[][..], Vec::as_slice), Cheat::RepairVehicle).is_ok() {
+        match repair_vehicle_ptr(base, vehicle) {
+            Ok(_) => said.push("vehicle repaired".to_owned()),
+            Err(why) => said.push(format!("repair: {why}")),
+        }
+    }
+    match set_cash(base, dollars) {
+        Ok(text) => said.push(text),
+        Err(why) => said.push(format!("cash: {why}")),
+    }
+    Ok(format!("Reset: {}.", said.join("; ")))
+}
+
+/// What a walk of an inventory area found: the cash entries' counts.
+struct CashEntries {
+    entries: Vec<usize>,
+    base: usize,
+}
+
+/// The count walk's callback, ours: the entry of the cash item in `node`, if
+/// any, noted (`capture` holds a pointer to a [`CashEntries`]). Returns 1:
+/// the walk goes on.
+extern "system" fn note_cash_entry(capture: *const usize, node: *const u8, x: u32) -> u32 {
+    type Lookup = unsafe extern "system" fn(usize, u32, u32, u32) -> usize;
+    // SAFETY: the capture is ours (two pointers, copied by the game's closure
+    // copy); the node is the walk's, as the game's own callback reads it.
+    unsafe {
+        let found = &mut *(capture.read() as *mut CashEntries);
+        let container = (node.add(8) as *const usize).read_unaligned();
+        let slot = u32::from((node.add(0x10) as *const u16).read_unaligned());
+        let entry = game::<Lookup>(found.base, CASH_ENTRY_LOOKUP)(container, slot, CASH_ITEM, x);
+        if entry != 0 && !found.entries.contains(&entry) {
+            found.entries.push(entry);
+        }
+    }
+    1
+}
+
+/// The cash entries of the player's inventory in `area` (as the game's count
+/// walks them).
+fn cash_entries(base: usize, record: usize, area: u32) -> Vec<usize> {
+    type Live = unsafe extern "system" fn(u32, usize) -> u32;
+    type Area = unsafe extern "system" fn(u32) -> usize;
+    type Walk = unsafe extern "system" fn(usize, usize, *mut u8);
+    let (Some(a), Some(b)) = (peek(record + 0xc, 4), peek(record + 0x10, 8)) else { return Vec::new() };
+    if unsafe { game::<Live>(base, INVENTORY_LIVE)(a as u32, b as usize) } == 0 {
+        return Vec::new();
+    }
+    let area = unsafe { game::<Area>(base, INVENTORY_AREA)(area) };
+    if area == 0 {
+        return Vec::new();
+    }
+    let mut found = CashEntries { entries: Vec::new(), base };
+    // The closure as the count makes it: 0x50 bytes of storage from the first
+    // 16-byte boundary past +8, the call at +0x50, the copy at +0x58 and the
+    // finish at +0x60 (`CASH_WALK`); the base 8 past a 16-byte boundary, as
+    // the game's own sits on its stack.
+    #[repr(C, align(16))]
+    struct Frame([u8; 0x80]);
+    let mut frame = Frame([0; 0x80]);
+    let closure = unsafe { frame.0.as_mut_ptr().add(8) };
+    let capture: [usize; 2] = [&mut found as *mut CashEntries as usize, 0];
+    unsafe {
+        std::ptr::copy_nonoverlapping(capture.as_ptr().cast::<u8>(), closure.add(8), 16);
+        (closure.add(0x50) as *mut usize).write_unaligned(note_cash_entry as *const () as usize);
+        (closure.add(0x58) as *mut usize).write_unaligned(base + COPY_16_BYTES);
+        (closure.add(0x60) as *mut usize).write_unaligned(base + NOTHING);
+        game::<Walk>(base, INVENTORY_WALK)(record, area, closure);
+    }
+    found.entries
+}
+
+/// The player's cash set to exactly `dollars`: the difference put into (or
+/// taken from) the cash entries the game's own count adds up; with none yet,
+/// a reward grant makes one first.
+fn set_cash(base: usize, target: i64) -> Result<String, String> {
+    if !(0..=2_000_000_000).contains(&target) {
+        return Err("Cash from $0 to $2,000,000,000.".to_owned());
+    }
+    type Inventory = unsafe extern "system" fn() -> usize;
+    type InventoryId = unsafe extern "system" fn(usize) -> u32;
+    type Record = unsafe extern "system" fn(usize, u32) -> usize;
+    type CashIn = unsafe extern "system" fn(u32, u32) -> i64;
+    let inventory = unsafe { game::<Inventory>(base, PLAYER_INVENTORY)() };
+    if inventory == 0 {
+        return Err("The player has no inventory yet.".to_owned());
+    }
+    let id_fn = peek(inventory, 8).and_then(|vtable| peek(vtable as usize + 8, 8)).filter(|f| *f != 0).ok_or("Inventory unreadable.")?;
+    let inventory_id = unsafe { std::mem::transmute::<usize, InventoryId>(id_fn as usize)(inventory) };
+    let cash = || CASH_AREAS.iter().map(|area| unsafe { game::<CashIn>(base, CASH_IN)(inventory_id, *area) }).sum::<i64>();
+    let manager = peek(base + INVENTORY_MANAGER, 8).filter(|m| *m != 0).ok_or("No inventory manager.")? as usize;
+    let record = unsafe { game::<Record>(base, INVENTORY_RECORD)(manager, inventory_id) };
+    if record == 0 {
+        return Err("The player's inventory has no record.".to_owned());
+    }
+    let entries = |base: usize| -> Vec<usize> { CASH_AREAS.iter().flat_map(|&a| cash_entries(base, record, a)).collect() };
+    let before = cash();
+    let mut found = entries(base);
+    if found.is_empty() && target > 0 {
+        // No cash entry yet: the game's grant makes one.
+        add_cash(base)?;
+        found = entries(base);
+    }
+    if found.is_empty() {
+        return if target == 0 && before == 0 { Ok("Cash $0.".to_owned()) } else { Err("No cash entry in the inventory.".to_owned()) };
+    }
+    let mut left = target - cash();
+    for (i, &entry) in found.iter().enumerate() {
+        let now = peek(entry + ENTRY_COUNT, 8).ok_or("A cash entry is unreadable.")? as i64;
+        // The rest goes into the first entry; later ones only give up theirs.
+        let new = if i == 0 { now + left } else { now };
+        let new = new.max(0);
+        left -= new - now;
+        if new != now {
+            // SAFETY: the entry the game's own lookup gave; its count is the
+            // `i64` its count adds up.
+            unsafe { ((entry + ENTRY_COUNT) as *mut i64).write_unaligned(new) };
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    // What is still to take (the first entry went to 0): from the others.
+    if left < 0 {
+        for &entry in found.iter().skip(1) {
+            let now = peek(entry + ENTRY_COUNT, 8).unwrap_or(0) as i64;
+            let new = (now + left).max(0);
+            left -= new - now;
+            unsafe { ((entry + ENTRY_COUNT) as *mut i64).write_unaligned(new) };
+            if left == 0 {
+                break;
+            }
+        }
+    }
+    let after = cash();
+    feed::publish_cash(Some(after));
+    if after == target {
+        Ok(format!("Cash {} -> {}.", dollars(before), dollars(after)))
+    } else {
+        Err(format!("Cash {} -> {} (asked {}).", dollars(before), dollars(after), dollars(target)))
     }
 }
 

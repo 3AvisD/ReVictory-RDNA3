@@ -200,6 +200,173 @@ pub enum Cheat {
     RemoveClothing { hash: u32, is_outfit: bool },
     /// Refresh live vehicle, weather, and character clothing catalogs.
     RefreshCatalogs,
+    /// Benchmark tools: the player (or the player's vehicle) moved to a world
+    /// position; floats as their bits (so the cheat stays `Eq`/`Hash`), the
+    /// heading `u32::MAX` to keep the current one ([`Cheat::teleport`]).
+    Teleport { x: u32, y: u32, z: u32, heading: u32 },
+    /// Benchmark tools: the player's cash set to exactly this many dollars.
+    SetCash(i64),
+    /// Benchmark tools: how far the player goes each frame, times the game's
+    /// own movement (1 = off), on foot and in vehicles.
+    SpeedBoost(u8),
+    /// Benchmark tools: fly mode (arrow keys, Page Up / Page Down) at this many
+    /// metres a second; 0 = off.
+    Fly(u16),
+    /// Benchmark tools: health full, no wanted level, the vehicle repaired and
+    /// the cash set to this many dollars (the state a test begins from).
+    ResetTestState(i64),
+}
+
+impl Cheat {
+    /// [`Cheat::Teleport`] to `(x, y, z)`, turned to `heading` (degrees) if given.
+    pub fn teleport(x: f32, y: f32, z: f32, heading: Option<f32>) -> Cheat {
+        Cheat::Teleport { x: x.to_bits(), y: y.to_bits(), z: z.to_bits(), heading: heading.map_or(u32::MAX, f32::to_bits) }
+    }
+
+    /// The position and heading of a [`Cheat::Teleport`].
+    pub fn teleport_target(self) -> Option<(f32, f32, f32, Option<f32>)> {
+        match self {
+            Cheat::Teleport { x, y, z, heading } => Some((
+                f32::from_bits(x),
+                f32::from_bits(y),
+                f32::from_bits(z),
+                (heading != u32::MAX).then(|| f32::from_bits(heading)),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Where the player is (benchmark tools), as the HLE side last read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlayerPose {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub heading: f32,
+    pub in_vehicle: bool,
+}
+
+static PLAYER_POSE: Mutex<Option<(PlayerPose, Instant)>> = Mutex::new(None);
+static PLAYER_CASH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+static SPEED_BOOST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+static FLY_SPEED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// The HLE side read the player's pose.
+pub fn publish_player_pose(pose: Option<PlayerPose>) {
+    *PLAYER_POSE.lock().unwrap_or_else(|e| e.into_inner()) = pose.map(|p| (p, Instant::now()));
+}
+
+/// The player's pose, if read in the last two seconds.
+pub fn player_pose() -> Option<PlayerPose> {
+    let pose = *PLAYER_POSE.lock().unwrap_or_else(|e| e.into_inner());
+    pose.filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(2)).map(|(p, _)| p)
+}
+
+/// The player's cash as the HLE side last counted it.
+pub fn publish_cash(dollars: Option<i64>) {
+    PLAYER_CASH.store(dollars.unwrap_or(i64::MIN), Relaxed);
+}
+
+pub fn player_cash() -> Option<i64> {
+    Some(PLAYER_CASH.load(Relaxed)).filter(|&c| c != i64::MIN)
+}
+
+/// The speed multiplier in effect (1 = off).
+pub fn set_speed_boost(times: u8) {
+    SPEED_BOOST.store(times.max(1), Relaxed);
+}
+
+pub fn speed_boost() -> u8 {
+    SPEED_BOOST.load(Relaxed).max(1)
+}
+
+/// Fly mode's speed in metres a second (0 = off).
+pub fn set_fly_speed(speed: u16) {
+    FLY_SPEED.store(speed, Relaxed);
+}
+
+pub fn fly_speed() -> u16 {
+    FLY_SPEED.load(Relaxed)
+}
+
+/// The saved benchmark spots (`%LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml`,
+/// the `[[spot]]` entries `scripts\bench.ps1` and `VICTORY_BENCH_COORDS`' F9
+/// use).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchSpot {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub heading: Option<f32>,
+}
+
+/// Where the saved spots are kept.
+pub fn bench_spots_path() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::Path::new(&dir).join("ReVIctory").join("bench_bookmarks.toml"))
+}
+
+/// The `[[spot]]` entries of `text` (other tables and keys are skipped).
+pub fn parse_bench_spots(text: &str) -> Vec<BenchSpot> {
+    let mut out: Vec<BenchSpot> = Vec::new();
+    let mut cur: Option<(String, [Option<f32>; 4])> = None;
+    let finish = |out: &mut Vec<BenchSpot>, cur: Option<(String, [Option<f32>; 4])>| {
+        if let Some((name, [Some(x), Some(y), Some(z), heading])) = cur {
+            out.push(BenchSpot { name, x, y, z, heading });
+        }
+    };
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            finish(&mut out, cur.take());
+            if line == "[[spot]]" {
+                cur = Some((format!("spot {}", out.len() + 1), [None; 4]));
+            }
+            continue;
+        }
+        let Some((spot_name, vals)) = cur.as_mut() else { continue };
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "name" => *spot_name = v.trim_matches('"').to_owned(),
+            "x" | "y" | "z" | "heading" => {
+                let i = ["x", "y", "z", "heading"].iter().position(|n| *n == k).unwrap_or(0);
+                vals[i] = v.parse().ok();
+            }
+            _ => {}
+        }
+    }
+    finish(&mut out, cur);
+    out
+}
+
+/// The saved spots, read from [`bench_spots_path`].
+pub fn bench_spots() -> Vec<BenchSpot> {
+    bench_spots_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_bench_spots(&t)).unwrap_or_default()
+}
+
+/// `spots` written as `[[spot]]` entries.
+pub fn format_bench_spots(spots: &[BenchSpot]) -> String {
+    let mut out = String::from("# Benchmark spots (ReVIctory Cheats tab, scripts\\bench.ps1, VICTORY_BENCH_COORDS F9).\n");
+    for s in spots {
+        let name = s.name.replace('"', "'");
+        out.push_str(&format!("\n[[spot]]\nname = \"{name}\"\nx = {:.2}\ny = {:.2}\nz = {:.2}\n", s.x, s.y, s.z));
+        if let Some(h) = s.heading {
+            out.push_str(&format!("heading = {h:.1}\n"));
+        }
+    }
+    out
+}
+
+/// Writes `spots` to [`bench_spots_path`].
+pub fn save_bench_spots(spots: &[BenchSpot]) -> std::io::Result<()> {
+    let path = bench_spots_path().ok_or_else(|| std::io::Error::other("no LOCALAPPDATA"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, format_bench_spots(spots))
 }
 
 /// A vehicle discovered live from the game's vehicle metadata store.
@@ -266,7 +433,7 @@ pub const CHEAT_VEHICLES: [(u8, &str); 8] =
 
 impl Cheat {
     /// Each kind of cheat once (parameterized variants carry default values).
-    pub const ALL: [Cheat; 21] = [
+    pub const ALL: [Cheat; 26] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
@@ -288,6 +455,11 @@ impl Cheat {
         Cheat::EquipClothing { hash: 0, is_outfit: false },
         Cheat::RemoveClothing { hash: 0, is_outfit: false },
         Cheat::RefreshCatalogs,
+        Cheat::Teleport { x: 0, y: 0, z: 0, heading: 0 },
+        Cheat::SetCash(0),
+        Cheat::SpeedBoost(1),
+        Cheat::Fly(0),
+        Cheat::ResetTestState(0),
     ];
 
     /// The cheat without its value (what availability and outcomes are
@@ -304,6 +476,11 @@ impl Cheat {
             Cheat::GodMode(_) => Cheat::GodMode(false),
             Cheat::EquipClothing { .. } => Cheat::EquipClothing { hash: 0, is_outfit: false },
             Cheat::RemoveClothing { .. } => Cheat::RemoveClothing { hash: 0, is_outfit: false },
+            Cheat::Teleport { .. } => Cheat::Teleport { x: 0, y: 0, z: 0, heading: 0 },
+            Cheat::SetCash(_) => Cheat::SetCash(0),
+            Cheat::SpeedBoost(_) => Cheat::SpeedBoost(1),
+            Cheat::Fly(_) => Cheat::Fly(0),
+            Cheat::ResetTestState(_) => Cheat::ResetTestState(0),
             c => c,
         }
     }
@@ -340,6 +517,11 @@ impl Cheat {
             Cheat::RemoveClothing { is_outfit: true, .. } => "Remove outfit",
             Cheat::RemoveClothing { is_outfit: false, .. } => "Remove clothing",
             Cheat::RefreshCatalogs => "Refresh catalogs",
+            Cheat::Teleport { .. } => "Teleport",
+            Cheat::SetCash(_) => "Set cash",
+            Cheat::SpeedBoost(_) => "Speed multiplier",
+            Cheat::Fly(_) => "Fly mode",
+            Cheat::ResetTestState(_) => "Reset test state",
         }
     }
 }
@@ -738,5 +920,53 @@ mod tests {
         drop_cheat_requests("Cheats were turned off.");
         assert!(!cheats_pending());
         assert_eq!(last_outcome(Cheat::WantedDown), Some((Outcome::Refused, "Cheats were turned off.".to_owned())));
+    }
+
+    #[test]
+    fn bench_spots_round_trip_and_parse_bench_ps1_bookmarks() {
+        let spots = vec![
+            BenchSpot { name: "Downtown \"Heavy\"".into(), x: -2139.25, y: -5542.18, z: 5.08, heading: Some(8.8) },
+            BenchSpot { name: "Beach".into(), x: 1024.5, y: -320.0, z: 12.25, heading: None },
+        ];
+        let text = format_bench_spots(&spots);
+        let parsed = parse_bench_spots(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "Downtown 'Heavy'");
+        assert!((parsed[0].x - -2139.25).abs() < 0.01);
+        assert!((parsed[0].y - -5542.18).abs() < 0.01);
+        assert!((parsed[0].z - 5.08).abs() < 0.01);
+        assert_eq!(parsed[0].heading, Some(8.8));
+        assert_eq!(parsed[1].name, "Beach");
+        assert_eq!(parsed[1].heading, None);
+
+        // Format written by `bench.rs::format_bookmark_toml` / `scripts/bench.ps1`
+        // plus comments and unrelated tables that must be skipped cleanly.
+        let bookmark_file = "\
+# saved by F9
+[meta]
+note = \"ignored\"
+
+[[spot]]
+name = \"spot_1\" # inline comment
+x = -2139.20
+y = -5542.18
+z = 5.08
+heading = 8.8
+
+[[spot]]
+# missing z -> skipped
+name = \"incomplete\"
+x = 1.0
+y = 2.0
+
+[[spot]]
+x = 10.0
+y = 20.0
+z = 30.0
+";
+        let from_file = parse_bench_spots(bookmark_file);
+        assert_eq!(from_file.len(), 2);
+        assert_eq!(from_file[0], BenchSpot { name: "spot_1".into(), x: -2139.20, y: -5542.18, z: 5.08, heading: Some(8.8) });
+        assert_eq!(from_file[1], BenchSpot { name: "spot 2".into(), x: 10.0, y: 20.0, z: 30.0, heading: None });
     }
 }

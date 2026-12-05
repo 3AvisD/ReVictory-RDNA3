@@ -1112,6 +1112,8 @@ mod title {
     pub(super) fn update_point() {
         if GLIDE_ACTIVE.load(Relaxed) {
             let _ = std::panic::catch_unwind(step_active_glide);
+        } else if TOOLS.load(Relaxed) && victory_gpu::overlay::feed::cheats_enabled() {
+            let _ = std::panic::catch_unwind(step_tools);
         }
         if !PENDING_GAME_OP.load(Relaxed) {
             return;
@@ -1726,6 +1728,233 @@ mod title {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // Benchmark tools of the Cheats tab: teleport, the player's pose for the
+    // menu, a speed multiplier and fly mode (all on the game's update).
+    // -----------------------------------------------------------------------
+
+    /// Whether the Cheats tab's tools use these hooks (`tools_start`).
+    static TOOLS: AtomicBool = AtomicBool::new(false);
+    /// When the pose was last published to the menu.
+    static POSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    /// Speed multiplier: where the player was after the last step.
+    static BOOST_LAST: Mutex<Option<(f32, f32, f32)>> = Mutex::new(None);
+    /// Fly mode: the position and heading the player is held at, and when it
+    /// last moved.
+    static FLY: Mutex<Option<(f32, f32, f32, f32, Instant)>> = Mutex::new(None);
+    /// Last non-zero fly speed (for the `F10` toggle hotkey without opening F1).
+    static LAST_FLY_SPEED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(60);
+    /// Edge-trigger latch for `F10` (fly toggle) and `Ctrl+]` (next saved spot).
+    static HOTKEY_F10_DOWN: AtomicBool = AtomicBool::new(false);
+    static HOTKEY_SPOT_DOWN: AtomicBool = AtomicBool::new(false);
+    /// Next saved spot index for `Ctrl+]`.
+    static NEXT_SPOT_IDX: AtomicUsize = AtomicUsize::new(0);
+
+    /// Verifies the hooks for the Cheats tab's tools (once; also without
+    /// `VICTORY_BENCH`). Called off the game's threads.
+    pub(super) fn tools_start(base: usize) {
+        if base == 0 {
+            return;
+        }
+        BASE.store(base, Relaxed);
+        VERIFIED.get_or_init(|| verify(base));
+        TOOLS.store(true, Relaxed);
+    }
+
+    /// Whether teleporting can be done (the hooks are this build's).
+    pub(super) fn tools_teleport_ok() -> bool {
+        VERIFIED.get().is_some_and(|v| v.teleport_ok)
+    }
+
+    /// Moves the player (or the player's vehicle) now; on the game's update
+    /// or task queue only.
+    pub(super) fn tools_teleport(x: f32, y: f32, z: f32, heading: Option<f32>) -> Result<String, String> {
+        // A fly or speed step after this starts from the new place.
+        *BOOST_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(f) = FLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            (f.0, f.1, f.2) = (x, y, z);
+            if let Some(h) = heading {
+                f.3 = h;
+            }
+        }
+        run_teleport(BASE.load(Relaxed), "menu", x, y, z, heading)
+    }
+
+    /// Whether `vk` is held while the game's window is in front.
+    fn key_down(vk: i32) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        // SAFETY: plain Win32 call without pointers.
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    fn game_in_front() -> bool {
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        // SAFETY: plain Win32 calls; `pid` is a local out value.
+        unsafe {
+            let w = GetForegroundWindow();
+            if w.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, &mut pid);
+            pid == GetCurrentProcessId()
+        }
+    }
+
+    /// One step of the tools on the game's update (every frame while the
+    /// Cheats tab is on): the pose for the menu five times a second, then fly
+    /// mode or the speed multiplier.
+    fn step_tools() {
+        let base = BASE.load(Relaxed);
+        if base == 0 || !tools_teleport_ok() {
+            return;
+        }
+        let now = Instant::now();
+        let pose = read_player_pose(base);
+        {
+            let mut at = POSE_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200)) {
+                *at = Some(now);
+                victory_gpu::overlay::feed::publish_player_pose(pose.map(|(p, v)| victory_gpu::overlay::feed::PlayerPose {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    heading: p.heading_deg,
+                    in_vehicle: v,
+                }));
+            }
+        }
+        let fly_now = victory_gpu::overlay::feed::fly_speed();
+        if fly_now > 0 {
+            LAST_FLY_SPEED.store(fly_now, Relaxed);
+        }
+        if game_in_front() {
+            const VK_CONTROL: i32 = 0x11;
+            const VK_F10: i32 = 0x79;
+            const VK_OEM_6: i32 = 0xDD; // ']'
+            let f10 = key_down(VK_F10);
+            if f10 && !HOTKEY_F10_DOWN.swap(true, Relaxed) {
+                let next = if fly_now > 0 { 0 } else { LAST_FLY_SPEED.load(Relaxed).max(10) };
+                victory_gpu::overlay::feed::set_fly_speed(next);
+                let msg = if next > 0 {
+                    format!("Fly mode on at {next} m/s (F10).")
+                } else {
+                    "Fly mode off (F10).".to_owned()
+                };
+                tracing::info!("{msg}");
+                victory_gpu::overlay::feed::cheat_outcome(
+                    victory_gpu::overlay::feed::Cheat::Fly(0),
+                    victory_gpu::overlay::feed::Outcome::Applied,
+                    msg,
+                );
+            } else if !f10 {
+                HOTKEY_F10_DOWN.store(false, Relaxed);
+            }
+            let next_spot = key_down(VK_CONTROL) && key_down(VK_OEM_6);
+            if next_spot && !HOTKEY_SPOT_DOWN.swap(true, Relaxed) {
+                let spots = victory_gpu::overlay::feed::bench_spots();
+                if !spots.is_empty() {
+                    let idx = NEXT_SPOT_IDX.fetch_add(1, Relaxed) % spots.len();
+                    let s = &spots[idx];
+                    let res = tools_teleport(s.x, s.y, s.z, s.heading);
+                    let (outcome, msg) = match res {
+                        Ok(_) => (
+                            victory_gpu::overlay::feed::Outcome::Applied,
+                            format!("Teleported to saved spot '{}' ({}/{}).", s.name, idx + 1, spots.len()),
+                        ),
+                        Err(e) => (victory_gpu::overlay::feed::Outcome::Refused, e),
+                    };
+                    tracing::info!(spot = %s.name, "{msg}");
+                    victory_gpu::overlay::feed::cheat_outcome(
+                        victory_gpu::overlay::feed::Cheat::teleport(0.0, 0.0, 0.0, None),
+                        outcome,
+                        msg,
+                    );
+                }
+            } else if !next_spot {
+                HOTKEY_SPOT_DOWN.store(false, Relaxed);
+            }
+        } else {
+            HOTKEY_F10_DOWN.store(false, Relaxed);
+            HOTKEY_SPOT_DOWN.store(false, Relaxed);
+        }
+        let fly = victory_gpu::overlay::feed::fly_speed();
+        if fly > 0 {
+            *BOOST_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            step_fly(base, pose, f32::from(fly), now);
+            return;
+        }
+        *FLY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let boost = victory_gpu::overlay::feed::speed_boost();
+        let mut last = BOOST_LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((p, _)) = pose.filter(|_| boost > 1) else {
+            *last = None;
+            return;
+        };
+        let here = (p.x, p.y, p.z);
+        let Some(was) = *last else {
+            *last = Some(here);
+            return;
+        };
+        let d = (here.0 - was.0, here.1 - was.1, here.2 - was.2);
+        let len = (d.0 * d.0 + d.1 * d.1 + d.2 * d.2).sqrt();
+        // The game's own step this frame, taken (k - 1) times more; a jump
+        // (a cut scene, a teleport, a respawn) or standing still is left alone.
+        if !(0.005..=12.0).contains(&len) {
+            *last = Some(here);
+            return;
+        }
+        let k = f32::from(boost) - 1.0;
+        let to = (here.0 + d.0 * k, here.1 + d.1 * k, here.2 + d.2.max(0.0) * k);
+        if run_teleport(base, "speed", to.0, to.1, to.2, None).is_ok() {
+            *last = Some(to);
+        } else {
+            *last = Some(here);
+        }
+    }
+
+    /// Fly mode: the player held where we keep them; arrow keys move forward,
+    /// back and turn, Page Up / Page Down climb and sink, Shift is four times
+    /// as fast (only while the game's window is in front).
+    fn step_fly(base: usize, pose: Option<(WorldPos, bool)>, speed: f32, now: Instant) {
+        let mut fly = FLY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = fly.as_mut() else {
+            if let Some((p, _)) = pose {
+                *fly = Some((p.x, p.y, p.z, p.heading_deg, now));
+            }
+            return;
+        };
+        let dt = now.duration_since(state.4).as_secs_f32().clamp(0.0, 0.1);
+        state.4 = now;
+        if game_in_front() {
+            const VK_SHIFT: i32 = 0x10;
+            const VK_PRIOR: i32 = 0x21;
+            const VK_NEXT: i32 = 0x22;
+            const VK_LEFT: i32 = 0x25;
+            const VK_UP: i32 = 0x26;
+            const VK_RIGHT: i32 = 0x27;
+            const VK_DOWN: i32 = 0x28;
+            let fast = if key_down(VK_SHIFT) { 4.0 } else { 1.0 };
+            let step = speed * fast * dt;
+            let turn = 90.0 * dt;
+            if key_down(VK_LEFT) {
+                state.3 = (state.3 + turn).rem_euclid(360.0);
+            }
+            if key_down(VK_RIGHT) {
+                state.3 = (state.3 - turn).rem_euclid(360.0);
+            }
+            let ahead = f32::from(i8::from(key_down(VK_UP)) - i8::from(key_down(VK_DOWN)));
+            if ahead != 0.0 {
+                (state.0, state.1) = forward_endpoint(state.0, state.1, state.3, step * ahead);
+            }
+            state.2 += step * f32::from(i8::from(key_down(VK_PRIOR)) - i8::from(key_down(VK_NEXT)));
+        }
+        let (x, y, z, h) = (state.0, state.1, state.2, state.3);
+        drop(fly);
+        let _ = run_teleport(base, "fly", x, y, z, Some(h));
+    }
+
     pub(super) fn start(base: usize) {
         if base == 0 {
             return;
@@ -1761,6 +1990,25 @@ mod title {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn start(base: usize) {
     title::start(base);
+}
+
+/// The Cheats tab's benchmark tools (teleport, pose, speed, fly) verify their
+/// hooks; off the game's threads.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn tools_start(base: usize) {
+    title::tools_start(base);
+}
+
+/// Whether teleporting works on this build of the game.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn tools_teleport_ok() -> bool {
+    title::tools_teleport_ok()
+}
+
+/// Moves the player or their vehicle; on the game's update or task queue.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn tools_teleport(x: f32, y: f32, z: f32, heading: Option<f32>) -> Result<String, String> {
+    title::tools_teleport(x, y, z, heading)
 }
 
 /// Game task-queue call-in (`victory_loader::queue_hook`). Single atomic load when idle.

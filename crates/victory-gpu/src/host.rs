@@ -1,4 +1,4 @@
-﻿//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
+//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
@@ -1326,6 +1326,7 @@ fn create() -> windows::core::Result<Host> {
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            crate::pipeline::make::set_amd_rdna4(amd && crate::indirect::amd_rdna4(&device));
         }
         let detected_nvidia = victory_shader::emit::host::is_nvidia(&device);
         victory_shader::emit::set_host_nvidia(detected_nvidia);
@@ -1693,8 +1694,7 @@ fn trim_batch_buffers() {
 
 /// A host-side callback run directly on the drawing queue right after a
 /// [`HostList`] is submitted (before any subsequent command list in the same
-/// or later submission), used for external queue-boundary passes such as
-/// DLSS 5 Super Resolution (`dlss5nr_upscaler_evaluate`).
+/// or later submission), used for external queue-boundary passes.
 pub(crate) type QueueHook = Box<dyn FnOnce(&ID3D12CommandQueue) + Send>;
 
 /// A host command list and its allocator, always used together.

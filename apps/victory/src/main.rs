@@ -15,6 +15,7 @@ mod shader;
 mod translate;
 #[cfg(windows)]
 mod warm;
+mod ziplogs;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -272,6 +273,9 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Bundle the newest logs and crash records into a zip for a bug report
+    /// (Windows user name taken out), naming any known crash found.
+    ZipLogs,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -379,6 +383,7 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::Config => show_config(),
+        Command::ZipLogs => ziplogs::run(),
     }
 }
 

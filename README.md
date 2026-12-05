@@ -1,8 +1,25 @@
 # ReVIctory for Radeon RX 7000
 
+**English** | [简体中文](README.zh-CN.md)
+
+[![GitHub stars](https://img.shields.io/github/stars/VGLALALA/ReVictory-RDNA3?style=social)](https://github.com/VGLALALA/ReVictory-RDNA3/stargazers)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/X35VPawd8y)
+[![QQ group](https://img.shields.io/badge/QQ%20group-711944749-12B7F5?logo=tencentqq&logoColor=white)](#community)
+
+## Community
+
+- Discord: https://discord.gg/X35VPawd8y
+- QQ group (QQ 群): **711944749**
+
+## Star history
+
+[![Star History Chart](https://api.star-history.com/svg?repos=VGLALALA/ReVictory-RDNA3&type=Date)](https://star-history.com/#VGLALALA/ReVictory-RDNA3&Date)
+
 A version of [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) tuned for **AMD Radeon
 RX 7000 graphics cards** (RDNA 3: RX 7600 up to RX 7900 XTX). It runs the Xbox Series
 version of the game on a Windows PC from **your own copy** of the game.
+
+> **DLSS 5 removed.** The DLSS 5 port (Neural Rendering, DLSS Super Resolution and the DLSS frame-generation bridge) has been deleted because of bad performance: it ran NVIDIA's libraries through ZLUDA, which cost far too much frame time and made frame pacing worse. Use AMD FSR for upscaling and frame generation.
 
 > **No game files are in this repository or its downloads.** You need your own copy of
 > the Xbox Series game, version 1.0.2.1, with its files readable on disk. This project is
@@ -49,9 +66,7 @@ Maintained by **VGLALALA** — built on **ReVIctory v0.5.0** with original **RDN
   - **PR #55 (`VICTORY_BCPACK_FAST_BC7=1`)**: BMI2 `pext` packed BC7 texture decoder (enabled by default in **Extra GPU optimizations**).
   - **PR #51 (`VICTORY_THIN_SPLIT=1`) & `VICTORY_LANE_CORE=1`**: included as opt-in switches for 12–16+ core CPUs (left off by default after locked A/B testing on an 8-core Ryzen 7 9800X3D showed they reduced `ThinStallMs` but increased game-thread CPU contention).
   - **PR #48** (BAR windows stay under VRAM residency line — fixes vanishing textures), **PR #41** (4 MiB root-view boundary fix — fixes black vehicle bodywork), and **PR #50** (FSR Native AA 100% preset).
-- **DLSS 5 Neural Rendering on AMD Radeon (RDNA 3)**:
-  - Dedicated **Settings → DLSS 5 Neural** tab in the v0.5.0 Tactical Slate launcher and live **F1** in-game controls, powered by [RedDukeDev's DLSS 5 runtime](https://github.com/RedDukeDev/dlss5-nr-amd-custom) over ZLUDA/HIP.
-  - Uses **native AMD FSR** for Super Resolution and Frame Generation and **DLSS 5 exclusively for Neural Rendering** (in-frame HDR post-upscale with full depth, motion vectors, and exposure, an `IN_FRAME_SEEN` latch that prevents HDR↔SDR menu flicker, smooth 4-frame blending, and selectable **Default / Large / Small (Fastest)** network presets).
+- **ZLUDA-based features removed**: DLSS 5 Neural Rendering, DLSS Super Resolution and the DLSS frame-generation bridge ran NVIDIA's libraries through ZLUDA and cost too much frame time; AMD FSR is the supported upscaler and frame generator.
 
 ## What you need
 
@@ -134,27 +149,6 @@ Balanced with frame generation:
   folder to go back.
 - **FSR 3** is the default because it is fast and needs nothing extra.
 
-## DLSS 5 Neural Rendering (and optional DLSS 5 SR / DLSS-G)
-
-This build integrates NVIDIA's **DLSS 5 Neural Rendering** (`nvngx_dlssnr.dll`) — plus optional **DLSS 5 Super Resolution** (`nvngx_dlss.dll`) and **DLSS Frame Generation** (`nvngx_dlssg.dll`) — on AMD Radeon GPUs via [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom) (`dlss5nr_runtime.dll` over ZLUDA/HIP).
-
-### Recommended RX 7000 setup
-- **Super Resolution & Frame Generation**: **AMD FSR 3.1** (or **FSR 4 Lite**) + **AMD FSR Frame Generation** — 100% native Direct3D 12 with no ZLUDA/CPU sync stall.
-- **DLSS 5 Neural Rendering**: open the **DLSS 5** tab in the launcher (or press **F1** in-game):
-  - **Neural rendering scale**: **35%** or **50% (Balanced)**
-  - **Execution mode**: **Async (Low Cost)** — runs on a background thread with smooth 4-frame blending (~27–35 ms per evaluation on RX 7900 XTX)
-  - **Follow motion vectors**: **On** — runs in-frame post-upscale with full depth, motion vectors, and exposure before the HUD is drawn
-
-### How to set up the DLSS 5 runtime files
-1. Download the release package from [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom).
-2. Copy its `OptiScaler\dlss5nr` folder into your game folder as `dlss5nr` next to `victory.exe` (or point to `dlss5nr_runtime.dll` using **BROWSE** on the **DLSS 5** tab).
-3. Launch `victory.exe`, open the **DLSS 5** tab, verify the inspector shows **RUNTIME DLL: Found** and **DLSS NR DLL: nvngx_dlssnr.dll ready**, and enable **Neural rendering scale**.
-
-### Advanced environment switches
-- **DLSS 5 Neural Rendering**: `VICTORY_DLSS5=0.25..1.0`, `VICTORY_DLSS5_MODE=async|sync`, `VICTORY_DLSS5_STYLE=0|1|2`, `VICTORY_DLSS5_STRENGTH=0.0..2.0`, `VICTORY_DLSS5_FOLLOW_MOTION=0|1`, `VICTORY_DLSS5_BLEND_FRAMES=0..8`, `VICTORY_DLSS5_DIR=<path>`
-- **DLSS 5 Super Resolution** (experimental, replaces FSR via command-list split): `VICTORY_DLSS_SR=1` (or `j`/`k`/`l`/`m`), `VICTORY_DLSS_SR_PRESET=auto|j|k|l|m`, `VICTORY_DLSS_SR_SHARPNESS=0.0..1.0`
-- **DLSS Frame Generation** (experimental, replaces FSR FG): `VICTORY_DLSSG=1..5` (2x–6x), `VICTORY_DLSSG_DIR=<path>`
-
 ## In the game
 
 | Key | Does |
@@ -208,7 +202,7 @@ switches, how it works, ray tracing, tools) is in the original README,
 This version builds on [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) by
 ReTerryDavis, which builds on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak
 and the forks and people its README credits ([docs/README-upstream.md](docs/README-upstream.md#credits)).
-The RX 7000 tuning and DLSS 5 integration were maintained by **VGLALALA**; the DLSS 5 runtime bridge uses [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom) (MIT); the title
+The RX 7000 tuning is maintained by **VGLALALA**; the title
 watchdog switch is from [Leonida Continued](https://github.com/ProjectLeonida/mandy) (GPL-3.0).
 
 ## License

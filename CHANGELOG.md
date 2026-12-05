@@ -6,7 +6,7 @@
 - **ZLUDA features**: DLSS 5 Neural Rendering, DLSS 5 Super Resolution and the DLSS
   frame-generation bridge (`dlss5_runtime.rs`, `dlss_sr.rs`, `dlssg.rs`, `neural.rs`), with
   their launcher tab, F1 overlay section, settings and environment switches. They ran
-  NVIDIA's libraries through ZLUDA and cost too much frame time. AMD FSR stays the
+  NVIDIA's libraries through ZLUDA and were deleted because of bad performance (far too much frame time, worse frame pacing). AMD FSR stays the
   upscaler and frame generator.
 - The old `.github/workflows/ci.yml` (clippy + tests).
 

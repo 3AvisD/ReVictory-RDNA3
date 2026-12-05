@@ -19,6 +19,8 @@ A version of [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) tuned for **
 RX 7000 graphics cards** (RDNA 3: RX 7600 up to RX 7900 XTX). It runs the Xbox Series
 version of the game on a Windows PC from **your own copy** of the game.
 
+> **DLSS 5 removed.** The DLSS 5 port (Neural Rendering, DLSS Super Resolution and the DLSS frame-generation bridge) has been deleted because of bad performance: it ran NVIDIA's libraries through ZLUDA, which cost far too much frame time and made frame pacing worse. Use AMD FSR for upscaling and frame generation.
+
 > **No game files are in this repository or its downloads.** You need your own copy of
 > the Xbox Series game, version 1.0.2.1, with its files readable on disk. This project is
 > not affiliated with or endorsed by the game's developer or publisher.

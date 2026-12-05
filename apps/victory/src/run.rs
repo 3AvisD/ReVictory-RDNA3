@@ -173,6 +173,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Before anything else lands below 4 GiB: room for the title's
+        // 32-bit graphics heap (`VICTORY_LOW_WINDOW_MB`).
+        victory_hle::modules::xmem::reserve_low_window();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -288,6 +291,15 @@ pub fn run(
         save_profile,
         saves_dir.display()
     );
+    // Last run's saves kept before this one touches them: a launch is the
+    // only moment the layer knows a session is about to start.
+    if execute && std::env::var("VICTORY_SAVE_BACKUPS").ok().as_deref() != Some("0") {
+        match victory_hle::profiles::backup_saves(&title_data_dir, &raw_profile) {
+            Ok(Some(backup)) => println!("saves backup   {}", backup.display()),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch"),
+        }
+    }
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;

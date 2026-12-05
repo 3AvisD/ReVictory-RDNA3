@@ -19,6 +19,8 @@
 **AMD Radeon RX 7000 显卡**（RDNA 3：RX 7600 至 RX 7900 XTX）调优。它让你用
 **自己的游戏副本**在 Windows PC 上运行该游戏的 Xbox Series 版本。
 
+> **已删除 DLSS 5。** DLSS 5 移植（神经渲染、DLSS 超分和 DLSS 帧生成桥接）因性能太差已被删除：它通过 ZLUDA 运行 NVIDIA 的库，帧时间开销过大，帧时间也更不稳定。超分和帧生成请使用 AMD FSR。
+
 > **本仓库及其下载中不包含任何游戏文件。** 你需要自己拥有 Xbox Series 版游戏
 > 1.0.2.1 的副本，且其文件可在磁盘上读取。本项目与游戏的开发商或发行商无关联，
 > 也未获其认可。
@@ -93,14 +95,7 @@ Windows 11、**4K**（`3840×2160`，AMD FSR 3.1 Balanced `2258×1270`）。
   - **PR #48**（BAR 窗口保持在显存驻留线以下——修复纹理消失）、**PR #41**
     （4 MiB 根视图边界修复——修复载具车身变黑）和 **PR #50**（FSR Native AA
     100% 预设）。
-- **AMD Radeon（RDNA 3）上的 DLSS 5 神经渲染**：
-  - v0.5.0 Tactical Slate 启动器中有专门的 **Settings → DLSS 5 Neural** 标签页，
-    并提供游戏内 **F1** 实时控制，基于
-    [RedDukeDev 的 DLSS 5 运行时](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
-    通过 ZLUDA/HIP 实现。
-  - 超分与帧生成使用**原生 AMD FSR**，**DLSS 5 仅用于神经渲染**（帧内 HDR
-    后置超分，具备完整深度、运动矢量和曝光；`IN_FRAME_SEEN` 锁存可防止 HDR↔SDR
-    菜单闪烁；平滑的 4 帧混合；可选 **Default / Large / Small (Fastest)** 网络预设）。
+- **已移除基于 ZLUDA 的功能**：DLSS 5 神经渲染、DLSS 超分和 DLSS 帧生成桥接通过 ZLUDA 运行 NVIDIA 的库，帧时间代价太大；超分和帧生成请使用 AMD FSR。
 
 ## 你需要准备
 
@@ -187,44 +182,6 @@ Windows 11、**4K**（`3840×2160`，AMD FSR 3.1 Balanced `2258×1270`）。
   **FSR version: FSR 4**。删除该文件夹即可恢复。
 - **FSR 3** 是默认值，因为它快且无需额外内容。
 
-## DLSS 5 神经渲染（以及可选的 DLSS 5 SR / DLSS-G）
-
-本构建通过 [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
-（`dlss5nr_runtime.dll` 基于 ZLUDA/HIP）在 AMD Radeon GPU 上集成了 NVIDIA 的
-**DLSS 5 神经渲染**（`nvngx_dlssnr.dll`），以及可选的 **DLSS 5 超分**
-（`nvngx_dlss.dll`）和 **DLSS 帧生成**（`nvngx_dlssg.dll`）。
-
-### 推荐的 RX 7000 设置
-- **超分与帧生成**：**AMD FSR 3.1**（或 **FSR 4 Lite**）+ **AMD FSR 帧生成**——
-  100% 原生 Direct3D 12，无 ZLUDA/CPU 同步停顿。
-- **DLSS 5 神经渲染**：打开启动器中的 **DLSS 5** 标签页（或游戏内按 **F1**）：
-  - **Neural rendering scale**：**35%** 或 **50% (Balanced)**
-  - **Execution mode**：**Async (Low Cost)**——在后台线程运行并平滑混合 4 帧
-    （RX 7900 XTX 上每次评估约 27–35 ms）
-  - **Follow motion vectors**：**开**——在 HUD 绘制之前，于帧内进行后置超分，
-    具备完整深度、运动矢量和曝光
-
-### 如何配置 DLSS 5 运行时文件
-1. 从 [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
-   下载发布包。
-2. 将其 `OptiScaler\dlss5nr` 文件夹复制到游戏文件夹，命名为 `dlss5nr`，与
-   `victory.exe` 放在一起（或在 **DLSS 5** 标签页用 **BROWSE** 指向
-   `dlss5nr_runtime.dll`）。
-3. 启动 `victory.exe`，打开 **DLSS 5** 标签页，确认检查器显示
-   **RUNTIME DLL: Found** 和 **DLSS NR DLL: nvngx_dlssnr.dll ready**，然后启用
-   **Neural rendering scale**。
-
-### 高级环境变量开关
-- **DLSS 5 神经渲染**：`VICTORY_DLSS5=0.25..1.0`、
-  `VICTORY_DLSS5_MODE=async|sync`、`VICTORY_DLSS5_STYLE=0|1|2`、
-  `VICTORY_DLSS5_STRENGTH=0.0..2.0`、`VICTORY_DLSS5_FOLLOW_MOTION=0|1`、
-  `VICTORY_DLSS5_BLEND_FRAMES=0..8`、`VICTORY_DLSS5_DIR=<path>`
-- **DLSS 5 超分**（实验性，通过命令列表拆分替代 FSR）：`VICTORY_DLSS_SR=1`
-  （或 `j`/`k`/`l`/`m`）、`VICTORY_DLSS_SR_PRESET=auto|j|k|l|m`、
-  `VICTORY_DLSS_SR_SHARPNESS=0.0..1.0`
-- **DLSS 帧生成**（实验性，替代 FSR FG）：`VICTORY_DLSSG=1..5`（2x–6x）、
-  `VICTORY_DLSSG_DIR=<path>`
-
 ## 游戏内
 
 | 按键 | 作用 |
@@ -278,9 +235,7 @@ cargo build --locked --release -p victory
 本版本基于 ReTerryDavis 的 [ReVIctory](https://github.com/ReTerryDavis/ReVIctory)，
 后者又基于 Marvisak 的 [VIctory](https://github.com/Marvisak/VIctory) 及其 README
 致谢的各个 fork 与人员（[docs/README-upstream.md](docs/README-upstream.md#credits)）。
-RX 7000 调优与 DLSS 5 集成由 **VGLALALA** 维护；DLSS 5 运行时桥接使用
-[RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
-（MIT）；标题 watchdog 开关来自
+RX 7000 调优由 **VGLALALA** 维护；标题 watchdog 开关来自
 [Leonida Continued](https://github.com/ProjectLeonida/mandy)（GPL-3.0）。
 
 ## 许可证
